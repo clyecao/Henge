@@ -14,26 +14,107 @@
 #import <objc/message.h>
 #import <TargetConditionals.h>
 #import <IOSurface/IOSurfaceRef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/utsname.h>
 #include "pvg_surface.h"
 
 /* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
-static int cursor_scale(void) {
+static _Atomic int cached_cursor_scale = 0;
+static _Atomic int cached_cursor_sharp = -1;
+
+static void cursor_prefs_refresh(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
 #if TARGET_OS_IPHONE
-    NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:@"henge.cursor.scale"];
-    if (saved >= 1 && saved <= 3) return (int)saved;
-    static int defaultScale;
+    NSInteger saved = [ud integerForKey:@"henge.cursor.scale"];
+    int scale;
+    if (saved >= 1 && saved <= 3) {
+        scale = (int)saved;
+    } else {
+        static int defaultScale;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            struct utsname u;
+            uname(&u);
+            defaultScale = strncmp(u.machine, "iPad", 4) ? 3 : 1;
+        });
+        scale = defaultScale;
+    }
+    atomic_store_explicit(&cached_cursor_scale, scale, memory_order_relaxed);
+#else
+    atomic_store_explicit(&cached_cursor_scale, 1, memory_order_relaxed);
+#endif
+    NSNumber *sharpSetting = [ud objectForKey:@"henge.cursor.sharp"];
+    int sharp = (sharpSetting && !sharpSetting.boolValue) ? 0 : 1;
+    atomic_store_explicit(&cached_cursor_sharp, sharp, memory_order_relaxed);
+}
+
+static void cursor_prefs_ensure(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        struct utsname u;
-        uname(&u);
-        defaultScale = strncmp(u.machine, "iPad", 4) ? 3 : 1;
+        cursor_prefs_refresh();
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
+                                                          object:nil
+                                                           queue:nil
+                                                      usingBlock:^(NSNotification *note) {
+                                                          (void)note;
+                                                          cursor_prefs_refresh();
+                                                      }];
     });
-    return defaultScale;
-#else
-    return 1;
-#endif
+}
+
+static int cursor_scale(void) {
+    int s = atomic_load_explicit(&cached_cursor_scale, memory_order_relaxed);
+    if (s) return s;
+    cursor_prefs_ensure();
+    return atomic_load_explicit(&cached_cursor_scale, memory_order_relaxed);
+}
+
+static int cursor_sharp(void) {
+    int s = atomic_load_explicit(&cached_cursor_sharp, memory_order_relaxed);
+    if (s >= 0) return s;
+    cursor_prefs_ensure();
+    return atomic_load_explicit(&cached_cursor_sharp, memory_order_relaxed);
+}
+
+typedef struct {
+    int inited;
+    int fail_libs;
+    int relabel_quiet;
+    int shader_dump; /* 0 = unset, 1 = nonzero, -1 = explicit 0 */
+    int heap_log;
+    int desc_dump;
+    int tally;
+    int cursor_log;
+    int gpu_test;
+    int color_probe;
+    const char *trace_file;
+    const char *host_dump;
+    const char *surface_dump;
+} PvgEnv;
+
+static PvgEnv pvg_env;
+
+static void pvg_env_refresh(void) {
+    const char *sd = getenv("HV_SHADER_DUMP");
+    pvg_env.fail_libs = getenv("HV_PVG_FAIL_LIBS") != NULL;
+    pvg_env.relabel_quiet = getenv("HV_PVG_RELABEL_QUIET") != NULL;
+    pvg_env.shader_dump = sd ? (atoi(sd) != 0 ? 1 : -1) : 0;
+    pvg_env.heap_log = getenv("HV_PVG_HEAP_LOG") != NULL;
+    pvg_env.desc_dump = getenv("HV_PVG_DESC_DUMP") != NULL;
+    pvg_env.tally = getenv("HV_PVG_TALLY") != NULL;
+    pvg_env.cursor_log = getenv("HV_PVG_CURSOR_LOG") != NULL;
+    pvg_env.gpu_test = getenv("HV_PVG_GPU_TEST") != NULL;
+    pvg_env.color_probe = getenv("HV_COLOR_PROBE") != NULL;
+    pvg_env.trace_file = getenv("HV_PVG_TRACE_FILE");
+    pvg_env.host_dump = getenv("HV_PVG_HOST_DUMP");
+    pvg_env.surface_dump = getenv("HV_PVG_SURFACE_DUMP");
+    pvg_env.inited = 1;
+}
+
+static inline const PvgEnv *pvg_env_get(void) {
+    if (!pvg_env.inited) pvg_env_refresh();
+    return &pvg_env;
 }
 
 #include <mach/mach.h>
@@ -457,7 +538,8 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
 }
 
 - (id)makeFunction:(uint64_t)at task:(uint32_t)task {
-    if (getenv("HV_PVG_FAIL_LIBS")) { /* testing: every library refused, as an OS that cannot load them does */
+    const PvgEnv *pe = pvg_env_get();
+    if (pe->fail_libs) { /* testing: every library refused, as an OS that cannot load them does */
         [self complain:@"library: refused (HV_PVG_FAIL_LIBS)"];
         return nil;
     }
@@ -498,7 +580,7 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
         library = [device newLibraryWithData:data error:&err];
         if (library) loaded_at = stage;
         if (!library && !first_err) first_err = err;
-        if (library && (stage != start_stage || (stage && first_err == nil && !getenv("HV_PVG_RELABEL_QUIET")))) {
+        if (library && (stage != start_stage || (stage && first_err == nil && !pe->relabel_quiet))) {
             [self complain:[NSString stringWithFormat:@"library: loaded relabelled for iOS 17 (stage %d; as sent: %@)", stage,
                                                       first_err.localizedDescription ?: @"not tried"]];
             start_stage = stage;
@@ -514,9 +596,9 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
            HV_SHADER_DUMP=0, the first 48 that had to be relabelled (Documents/shaders, as sent): what an OS that
            refuses them was sent, for relabelling to be checked against on a Mac. */
         static int relabelled_kept = 0;
-        const char *tf = getenv("HV_PVG_TRACE_FILE"), *sd = getenv("HV_SHADER_DUMP");
-        int keep = sd ? atoi(sd) != 0 : loaded_at > 0 && relabelled_kept < 48;
-        if (keep && !sd) relabelled_kept++;
+        const char *tf = pe->trace_file;
+        int keep = pe->shader_dump ? (pe->shader_dump > 0) : loaded_at > 0 && relabelled_kept < 48;
+        if (keep && !pe->shader_dump) relabelled_kept++;
         if (tf && keep) {
             NSString *dir = [[[NSString stringWithUTF8String:tf] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"shaders"];
             [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -573,7 +655,8 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
         id state = tag == 0xe ? [device newRenderPipelineStateWithDescriptor:descriptor error:&err]
                               : [device newRenderPipelineStateWithTileDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&err];
         if (!state) [self complain:[NSString stringWithFormat:@"pipeline %u: %@", tag, err.localizedDescription]];
-        if (tag == 0xe && getenv("HV_SHADER_DUMP") && atoi(getenv("HV_SHADER_DUMP"))) { /* m4 fork: blend state as this iOS read it */
+        const PvgEnv *pe = pvg_env_get();
+        if (tag == 0xe && pe->shader_dump > 0) { /* m4 fork: blend state as this iOS read it */
             MTLRenderPipelineDescriptor *rp = descriptor;
             for (int i = 0; i < 4; i++) {
                 MTLRenderPipelineColorAttachmentDescriptor *c = rp.colorAttachments[i];
@@ -585,7 +668,7 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
                         (unsigned long)c.writeMask);
             }
         }
-        if (state && tag == 0xe && getenv("HV_PVG_TRACE_FILE")) {
+        if (state && tag == 0xe && pe->trace_file) {
             MTLRenderPipelineDescriptor *rp = descriptor;
             objc_setAssociatedObject(state, "hvname", [NSString stringWithFormat:@"%@ / %@ -> fmt %lu blend %d", rp.vertexFunction.name, rp.fragmentFunction.name, (unsigned long)rp.colorAttachments[0].pixelFormat, (int)rp.colorAttachments[0].blendingEnabled], OBJC_ASSOCIATION_RETAIN);
         }
@@ -671,7 +754,7 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
     o->vpage = h.vpage;
     o->guest_backed = YES;
     heap_bytes += h.length;
-    if (getenv("HV_PVG_HEAP_LOG")) fprintf(stderr, "hengevm: pvg-metal: heap %llu KB at page %u, flags %x, now %llu MB of heaps\n", h.length >> 10, h.vpage, h.flags, heap_bytes >> 20);
+    if (pvg_env_get()->heap_log) fprintf(stderr, "hengevm: pvg-metal: heap %llu KB at page %u, flags %x, now %llu MB of heaps\n", h.length >> 10, h.vpage, h.flags, heap_bytes >> 20);
 }
 
 /* A buffer in a heap: {heap, offset, length}. */
@@ -900,7 +983,7 @@ static void sync_iosurface(HvObject *s) {
     /* HV_PVG_HOST_DUMP=prefix (debugging): the host surface as it is just before the guest's pixels go over it,
        for the first few multi-plane surfaces, with its layout in a .txt beside it: did the GPU draw something here
        that this copy throws away? */
-    const char *host_dump = getenv("HV_PVG_HOST_DUMP");
+    const char *host_dump = pvg_env_get()->host_dump;
     static int host_dumped;
     if (host_dump && s->plane_count && host_dumped < 12) {
         char path[1100];
@@ -940,7 +1023,7 @@ static void sync_iosurface(HvObject *s) {
         memcpy(base, from, MIN(s->alloc, IOSurfaceGetAllocSize(s->iosurface)));
     }
     IOSurfaceUnlock(s->iosurface, 0, NULL);
-    const char *dump = getenv("HV_PVG_SURFACE_DUMP");
+    const char *dump = pvg_env_get()->surface_dump;
     static int dumped;
     if (dump && s->plane_count && dumped < 6) {
         char path[1100];
@@ -971,7 +1054,7 @@ static const void *surface_phys(void *opaque, uint64_t pa, uint64_t length) {
        macOS 14's driver writes a compact one: u32 allocation at 0x10, width and height << 8 at 0x14 and 0x18, u32 row
        at 0x1c, bytes per pixel at 0x20 (BGRA 1920x1080: 007ec000 00078080 00043880 00001e00 00000004); one plane. */
     BOOL compact = hv_pvg_lite_old_driver(lite) != 0;
-    if (getenv("HV_PVG_DESC_DUMP")) {
+    if (pvg_env_get()->desc_dump) {
         fprintf(stderr, "surface-desc %llu:", mapping);
         for (int i = 0; i < 0x200; i += 4) fprintf(stderr, "%s%08x", i % 32 ? " " : "\n  ", *(const uint32_t *)(desc + i));
         fprintf(stderr, "\n");
@@ -2152,12 +2235,13 @@ typedef struct {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = nil;
     BOOL sync_after = NO;
+    const int tally = pvg_env_get()->tally;
     for (uint32_t i = 0; i < nres; i++) {
         HvObject *o = [self object:res[i * 2] task:task];
         if (!o) continue;
         if (o->mapped) refresh_pages(self, task, o);
         if (o->surface) sync_iosurface(o->surface);
-        if (getenv("HV_PVG_TALLY") && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
+        if (tally && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
             static uint32_t seen[256];
             uint32_t f = res[i * 2 + 1] & 0xff, key = res[i * 2] & 0xff;
             if (seen[key] != f + 1) {
@@ -2312,7 +2396,7 @@ static const uint8_t *half_to_byte(void) {
     cursor = bits, cursor_w = w, cursor_h = h, cursor_stride = (uint32_t)stride, cursor_hot_x = hx, cursor_hot_y = hy;
     cursor_tex = glyph;
     os_unfair_lock_unlock(&screen_lock);
-    if (getenv("HV_PVG_CURSOR_LOG")) fprintf(stderr, "pvgcursor glyph %ux%u hot %d,%d stride %u first alpha %u\n", w, h, hx, hy, (uint32_t)stride, bits[(size_t)(h / 2) * stride + (size_t)(w / 2) * 4 + 3]);
+    if (pvg_env_get()->cursor_log) fprintf(stderr, "pvgcursor glyph %ux%u hot %d,%d stride %u first alpha %u\n", w, h, hx, hy, (uint32_t)stride, bits[(size_t)(h / 2) * stride + (size_t)(w / 2) * 4 + 3]);
     [self drawCursor];
 }
 
@@ -2336,7 +2420,7 @@ static const uint8_t *half_to_byte(void) {
     const uint8_t *page = hv_pvg_lite_display_page(lite);
     if (!page || !cursor || !(cursor_shown || page[0xe04])) return;
     uint32_t where = __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE);
-    if (getenv("HV_PVG_CURSOR_LOG")) {
+    if (pvg_env_get()->cursor_log) {
         static uint32_t last;
         if (where != last) fprintf(stderr, "pvgcursor at %u,%u shown %d flag %d\n", where & 0xffff, where >> 16, cursor_shown, page[0xe04]);
         last = where;
@@ -2410,7 +2494,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         [CATransaction setDisableActions:YES];
         target.device = device;
         target.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        target.framebufferOnly = !(getenv("HV_PVG_GPU_TEST") || getenv("HV_COLOR_PROBE")); /* the probe copies the drawable out */
+        target.framebufferOnly = !(pvg_env_get()->gpu_test || pvg_env_get()->color_probe); /* the probe copies the drawable out */
         target.allowsNextDrawableTimeout = YES;
         target.maximumDrawableCount = 3;
         [CATransaction commit];
@@ -2595,14 +2679,13 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             [e setRenderPipelineState:cursor_pipe];
             [e setVertexBytes:r length:sizeof r atIndex:0];
             [e setFragmentTexture:ctex atIndex:0];
-            NSNumber *sharpSetting = [[NSUserDefaults standardUserDefaults] objectForKey:@"henge.cursor.sharp"];
-            [e setFragmentSamplerState:sharpSetting && !sharpSetting.boolValue ? screen_sampler : cursor_sampler atIndex:0];
+            [e setFragmentSamplerState:cursor_sharp() ? cursor_sampler : screen_sampler atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
         [e endEncoding];
         if (cp.on) cp_capture_post(self, drawable.texture, W, H, cb);
 #if !TARGET_OS_IPHONE
-        if (getenv("HV_PVG_GPU_TEST")) { /* the same pixels for a screenshot: this is the path a phone runs */
+        if (pvg_env_get()->gpu_test) { /* the same pixels for a screenshot: this is the path a phone runs */
             NSUInteger bytes = (NSUInteger)W * H * 4;
             if (!test_readback || test_readback.length < bytes) test_readback = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
             id<MTLBuffer> rb = test_readback;
@@ -2744,10 +2827,11 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->planar_uses = [NSMutableDictionary new];
         r->planar_hashes = [NSMutableDictionary new];
         r->complaints = [NSMutableSet new];
+        pvg_env_refresh();
         r->shot = getenv("HV_PVG_SHOT");
         cp_start(r);
 #if !TARGET_OS_IPHONE
-        if (getenv("HV_PVG_GPU_TEST")) r->layer = [CAMetalLayer layer];
+        if (pvg_env_get()->gpu_test) r->layer = [CAMetalLayer layer];
 #endif
 #if !TARGET_OS_IPHONE
         if (r->shot) {
@@ -2861,7 +2945,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                         os_unfair_lock_lock(&r->screen_lock);
                         r->cursor_shown = args[1] & 1;
                         os_unfair_lock_unlock(&r->screen_lock);
-                        if (getenv("HV_PVG_CURSOR_LOG")) fprintf(stderr, "pvgcursor show %u\n", args[1]);
+                        if (pvg_env_get()->cursor_log) fprintf(stderr, "pvgcursor show %u\n", args[1]);
                         [r drawCursor];
                     }
                 }

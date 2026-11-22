@@ -15,7 +15,10 @@ enum EngineTuning {
         "HV_HZ": "60",         // the refresh rate macOS is told its display has
         "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
-        "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
+        "HV_STATS": "0",       // seconds between engine stats lines in the log; 0 = off
+        "HV_SYNC_WAIT": "1",   // sleep on ulock instead of spinning when waiting for another CPU's TLBI ack
+        "HV_RANGE_DROP": "256", // drop remote TLB ranges up to 256 pages in one pass
+        "HV_HOIST_CHECK": "1", // hoist exit_req check out of backward conditional loop exits
         "HV_JIT_SEGMENTS": "8", // reclaim one segment when full; 1 restores whole-cache recycling
     ]
 

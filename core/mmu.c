@@ -21,6 +21,8 @@ static int granule_bits(uint32_t tg, int ttbr1) {
    call nothing in libc: hv_tlb_refill runs them from translated code without
    saving the guest's SIMD registers, which libc's memory routines would use. */
 static HvRam *ram_of(HvMachine *m, uint64_t pa) {
+    HvRam *main = m->main_ram;
+    if (main && pa - main->pa < main->size) return main;
     for (int i = 0; i < m->nram; i++)
         if (pa - m->ram[i].pa < m->ram[i].size) return &m->ram[i];
     return NULL;
@@ -1126,6 +1128,8 @@ static int user_entry(const HvTlbEntry *e) {
 }
 
 static HvRam *ram_of_host(HvMachine *m, const uint8_t *host) {
+    HvRam *main = m->main_ram;
+    if (main && (uint64_t)(host - main->host) < main->size) return main;
     for (int i = 0; i < m->nram; i++)
         if ((uint64_t)(host - m->ram[i].host) < m->ram[i].size) return &m->ram[i];
     return NULL;

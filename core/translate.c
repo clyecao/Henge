@@ -809,9 +809,9 @@ static void put_exit_to(Emit *e, uint64_t va) { /* to the dispatcher at va, gues
 }
 
 static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t pc) {
-    put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
+    put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
     uint32_t to_req = e->n;
-    put(e, 0x35000000u | 15);                                         /* cbnz w15, asked (below) */
+    put(e, 0x35000000u | 6);                                         /* cbnz w6, asked (below) */
     int p0 = e->in_cold;
     if (!p0) cold_on(e);
     link_here(e, to_req, p0);
@@ -863,12 +863,13 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
-    uint8_t s = 15; /* free scratch: the spill below is empty */
-    spill(e, &s, 1);
+    uint8_t s = 15; /* free scratch: never spilled, so the branch can be retargeted directly */
+    uint32_t sbare = (bare & ~0x1fu) | s;
+    int hoist = hoist_check(e, target, pc);
     put(e, LDR_X(s, 28, slot_of(rt)));
-    put(e, (bare & ~0x1fu) | s);
-    put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .nrestore = 1, .restore = {s}, .plain = 1});
-    unspill(e, &s, 1);
+    if (hoist) put_hoisted_check(e, sbare, target, pc);
+    put(e, sbare);
+    put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
     if (superblocks() && go_on(e, pc)) return 0;
     put_branch_exit(e, pc + 4, 1);
     return 1;
@@ -1582,8 +1583,9 @@ static int is_fp_insn(uint32_t insn) {
 }
 
 /* Returns 1 if the instruction ends the block. */
-static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
+static int translate_one(Emit *e, uint32_t insn, uint64_t pc, HvInsnKind *kind_out) {
     HvInsnKind kind = hv_classify(insn);
+    if (kind_out) *kind_out = kind;
     if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) {
         put_helper(e, pc, insn, HV_OP_FPTRAP);
         return 1;
@@ -1950,7 +1952,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
             e->cur_pc = va + 4ull * i;
             e->cur_i = i;
             e->u_prev = e->u_live = 0;
-            if (translate_one(e, code[i], va + 4ull * i)) return -1; /* cannot happen: groups hold no block ends */
+            if (translate_one(e, code[i], va + 4ull * i, NULL)) return -1; /* cannot happen: groups hold no block ends */
         }
         put(e, B_OP);
         patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
@@ -2000,9 +2002,9 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->cur_i = i;
         e->u_prev = e->u_live, e->u_live = 0;
         uint32_t n0 = e->n;
-        ended = translate_one(e, code[i], pc);
+        HvInsnKind k = 0;
+        ended = translate_one(e, code[i], pc, &k);
         if (m->stats_interval) {
-            HvInsnKind k = hv_classify(code[i]);
             m->stats.kind_insns[k & 15]++;
             m->stats.kind_words[k & 15] += e->n - n0;
         }

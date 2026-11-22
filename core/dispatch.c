@@ -564,10 +564,6 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     switch (info->op) {
     case HV_OP_MEM:
         cpu->m->stat_slow_mem++;
-        if (cpu->m->stats_interval) { /* --stats: which kinds of access take the slow path */
-            HvMemOp op;
-            if (hv_mem_decode(info->insn, &op) == 0 && op.kind < 12) cpu->m->stats.slow_kind[op.kind]++;
-        }
         return hv_mem_emulate(cpu, info->insn, info->pc);
     case HV_OP_MRS:
         return hv_sysreg_mrs(cpu, info->insn, info->pc);
@@ -1117,6 +1113,7 @@ static int run_loop(HvCpu *cpu, int one) {
     uint32_t since_tick = 0;
     uint64_t next_due = 0; /* host time of this CPU's next timer event, from its last tick (0: none armed) */
     uint64_t last_fault = ~0ull, prev_pc = 0;
+    uint64_t local_blocks = 0;
     HvBlock *prev_b = NULL;
     uint64_t *pending_chain = NULL;
     uint64_t chain_pc = 0;    /* where that exit was going, and in which state */
@@ -1278,7 +1275,8 @@ static int run_loop(HvCpu *cpu, int one) {
         prev_pc = cpu->pc;
         prev_b = b;
         if (m->stats_interval) m->stats.why[why]++;
-        m->stats.recent[m->stats.nrecent++ & 15] = cpu->pc | cpu->el;
+        if (m->log || m->gen_checks || m->stats_interval)
+            m->stats.recent[m->stats.nrecent++ & 15] = cpu->pc | cpu->el;
         if (why == 5 && m->stats_interval) {
             int kind = 6;
             /* A plain walk: fetching could raise an abort in the guest. */
@@ -1300,8 +1298,12 @@ static int run_loop(HvCpu *cpu, int one) {
         cpu->exit_reason = HV_EXIT_BRANCH;
         cpu->last_stub = 0;
         cpu->icount++;
-        m->stats.blocks++;
-        if (m->stats_interval && cpu->index == 0 && (m->stats.blocks & 0xffff) == 0) print_stats(cpu, 0);
+        if (m->ncpus <= 1) {
+            m->stats.blocks++;
+        } else if ((++local_blocks & 255) == 0) {
+            __atomic_fetch_add(&m->stats.blocks, 256, __ATOMIC_RELAXED);
+        }
+        if (m->stats_interval && cpu->index == 0 && (cpu->icount & 0xffff) == 0) print_stats(cpu, 0);
         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= hv_jit_extent(&m->jit) || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
         hv_enter(cpu, b->code);
