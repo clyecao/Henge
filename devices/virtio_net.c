@@ -26,13 +26,12 @@ static void notify(HvVirtio *v, int q) {
     if (any) hv_virtio_interrupt(v);
 }
 
-int hv_virtio_net_receive(HvVirtioNet *n, const uint8_t *frame, uint32_t len) {
+int hv_virtio_net_receive_noirq(HvVirtioNet *n, const uint8_t *frame, uint32_t len) {
     HvVirtio *v = &n->vio;
     static HvVirtqElem e;
     if (!(v->status & 4) || !v->q[RXQ].enabled || hv_virtq_pop(v, RXQ, &e) <= 0) return 0;
     if (hv_virtq_writable(&e) < HDR_LEN + len) { /* too small for it: drop the frame, return the buffer */
         hv_virtq_push(v, RXQ, &e, 0);
-        hv_virtio_interrupt(v);
         n->rx_dropped++;
         return 1;
     }
@@ -41,9 +40,18 @@ int hv_virtio_net_receive(HvVirtioNet *n, const uint8_t *frame, uint32_t len) {
     hv_virtq_write(v, &e, 0, hdr, HDR_LEN);
     hv_virtq_write(v, &e, HDR_LEN, frame, len);
     hv_virtq_push(v, RXQ, &e, HDR_LEN + len);
-    hv_virtio_interrupt(v);
     n->rx_frames++;
     return 1;
+}
+
+void hv_virtio_net_irq(HvVirtioNet *n) {
+    hv_virtio_interrupt(&n->vio);
+}
+
+int hv_virtio_net_receive(HvVirtioNet *n, const uint8_t *frame, uint32_t len) {
+    int ok = hv_virtio_net_receive_noirq(n, frame, len);
+    if (ok) hv_virtio_interrupt(&n->vio);
+    return ok;
 }
 
 HvVirtioNet *hv_virtio_net_create(HvMachine *m, HvPcie *bus, const uint8_t mac[6]) {

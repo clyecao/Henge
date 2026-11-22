@@ -193,6 +193,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     HvObject *parent;
     /* A multi-plane surface's key in the replay's planar table, while it counts as one of its users. */
     NSString *planar_key;
+    uint64_t verified_exec, last_sync_exec;
 }
 @end
 
@@ -205,6 +206,64 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
 }
 @end
 
+#define PVG_TASK_ARR_MAX 256
+#define PVG_REF_FLAT_MAX 65536
+
+@interface HvTaskTable : NSObject {
+@public
+    HvObject * __strong *arr;
+    uint32_t cap;
+    NSMutableDictionary<NSNumber *, HvObject *> *overflow;
+}
+- (HvObject *)objectForRef:(uint32_t)ref;
+- (void)setObject:(HvObject *)o forRef:(uint32_t)ref;
+- (void)removeRef:(uint32_t)ref;
+- (void)forEachObject:(void (^)(HvObject *o))block;
+@end
+
+@implementation HvTaskTable
+- (HvObject *)objectForRef:(uint32_t)ref {
+    if (ref < cap) return arr[ref];
+    if (ref >= PVG_REF_FLAT_MAX) return overflow[@(ref)];
+    return nil;
+}
+- (void)setObject:(HvObject *)o forRef:(uint32_t)ref {
+    if (ref >= PVG_REF_FLAT_MAX) {
+        if (!overflow) overflow = [NSMutableDictionary new];
+        overflow[@(ref)] = o;
+        return;
+    }
+    if (ref >= cap) {
+        uint32_t ncap = cap ? cap * 2u : 256u;
+        while (ncap <= ref) ncap *= 2u;
+        if (ncap > PVG_REF_FLAT_MAX) ncap = PVG_REF_FLAT_MAX;
+        HvObject * __strong *narr = (HvObject * __strong *)calloc(ncap, sizeof(id));
+        if (!narr) return;
+        for (uint32_t i = 0; i < cap; i++) {
+            narr[i] = arr[i];
+            arr[i] = nil;
+        }
+        free(arr);
+        arr = narr;
+        cap = ncap;
+    }
+    arr[ref] = o;
+}
+- (void)removeRef:(uint32_t)ref {
+    if (ref < cap) arr[ref] = nil;
+    else if (overflow) [overflow removeObjectForKey:@(ref)];
+}
+- (void)forEachObject:(void (^)(HvObject *o))block {
+    for (uint32_t i = 0; i < cap; i++)
+        if (arr[i]) block(arr[i]);
+    for (NSNumber *k in overflow) block(overflow[k]);
+}
+- (void)dealloc {
+    for (uint32_t i = 0; i < cap; i++) arr[i] = nil;
+    free(arr);
+}
+@end
+
 @class HvContext;
 
 @interface HvReplay : NSObject {
@@ -213,7 +272,11 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     dispatch_queue_t worker;
-    NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, HvObject *> *> *tasks;
+    HvTaskTable *task_arr[PVG_TASK_ARR_MAX];
+    NSMutableDictionary<NSNumber *, HvTaskTable *> *task_overflow;
+    uint8_t *cmd_scratch;
+    size_t cmd_scratch_cap;
+    uint64_t exec_seq, cur_exec_id;
     NSMutableDictionary<NSNumber *, id<MTLTexture>> *mapped_textures;
     NSMutableDictionary<NSNumber *, HvObject *> *surfaces;
     /* Multi-plane surfaces' host IOSurfaces by the guest memory they stand for: each process maps a surface
@@ -276,6 +339,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     dispatch_source_t shot_timer;
 }
 - (void)complain:(NSString *)what;
+- (HvTaskTable *)taskTable:(uint32_t)task create:(BOOL)create;
+- (void)removeTask:(uint32_t)task;
 - (HvObject *)object:(uint32_t)ref task:(uint32_t)task;
 - (void)drawCursor;
 - (BOOL)hasDisplayLayer;
@@ -370,21 +435,30 @@ static BOOL map_pages(HvReplay *r, uint32_t task, HvObject *o) {
     if (vm_allocate(mach_task_self(), &base, n << 14, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NO;
     uint32_t *pages = calloc(n, 4);
     hv_pvg_lite_task_pages(r->lite, task, o->vpage, n, pages);
-    for (uint64_t i = 0; i < n; i++) {
+    for (uint64_t i = 0; i < n;) {
         uint8_t *src = pages[i] ? hv_pvg_lite_page(r->lite, pages[i]) : NULL;
         if (!src) {
             pages[i] = 0;
+            i++;
             continue;
+        }
+        uint64_t run = 1;
+        while (i + run < n && pages[i + run]) {
+            uint8_t *next = hv_pvg_lite_page(r->lite, pages[i + run]);
+            if (next != src + (run << 14)) break;
+            run++;
         }
         vm_address_t to = base + (i << 14);
         vm_prot_t cur, max;
-        kern_return_t kr = vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+        kern_return_t kr = vm_remap(mach_task_self(), &to, (vm_size_t)(run << 14), 0, VM_FLAGS_OVERWRITE,
+                                    mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
         if (kr != KERN_SUCCESS) {
             fprintf(stderr, "hengevm: pvg-metal: vm_remap failed: %d\n", kr);
             vm_deallocate(mach_task_self(), base, n << 14);
             free(pages);
             return NO;
         }
+        i += run;
     }
     free(o->pages);
     o->pages = pages;
@@ -1014,9 +1088,13 @@ static void sync_iosurface(HvObject *s) {
             size_t rows = MIN((size_t)s->plane_h[i], IOSurfaceGetHeightOfPlane(s->iosurface, i));
             uint64_t src_row = s->plane_row[i], src_off = s->plane_from[i];
             if (!dst || !src_row || src_off > s->alloc || rows > (s->alloc - src_off) / src_row) continue;
-            size_t bytes = MIN((size_t)src_row, dst_row);
-            for (size_t y = 0; y < rows; y++)
-                memcpy(dst + y * dst_row, from + src_off + y * src_row, bytes);
+            if (dst_row == src_row) {
+                memcpy(dst, from + src_off, rows * dst_row);
+            } else {
+                size_t bytes = MIN((size_t)src_row, dst_row);
+                for (size_t y = 0; y < rows; y++)
+                    memcpy(dst + y * dst_row, from + src_off + y * src_row, bytes);
+            }
         }
     } else {
         uint8_t *base = IOSurfaceGetBaseAddress(s->iosurface);
@@ -1086,28 +1164,36 @@ static const void *surface_phys(void *opaque, uint64_t pa, uint64_t length) {
     }
     surface->surface_w = (uint32_t)sw, surface->surface_h = (uint32_t)sh;
     uint64_t n = surface->length >> 14;
-    vm_address_t base = 0;
+    vm_address_t vbase = 0;
     uint32_t *pages = hv_pvg_surface_pages(lite, surface_phys, list, n);
-    if (!pages || vm_allocate(mach_task_self(), &base, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+    if (!pages || vm_allocate(mach_task_self(), &vbase, surface->length, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         free(pages);
         [self complain:[NSString stringWithFormat:@"surface %llu has no pages", mapping]];
         return nil;
     }
-    surface->mapped = (uint8_t *)base;
+    surface->mapped = (uint8_t *)vbase;
     uint64_t mapped = 0;
-    for (uint64_t i = 0; i < n; i++) {
-        if (!(pages[i] & 1)) continue;
+    for (uint64_t i = 0; i < n;) {
+        if (!(pages[i] & 1)) { i++; continue; }
         uint8_t *src = hv_pvg_lite_phys(lite, (uint64_t)(pages[i] & ~1u) << 12, 0x4000);
-        if (!src) continue;
-        vm_address_t to = base + (i << 14);
+        if (!src) { i++; continue; }
+        uint64_t run = 1;
+        while (i + run < n && (pages[i + run] & 1)) {
+            uint8_t *next = hv_pvg_lite_phys(lite, (uint64_t)(pages[i + run] & ~1u) << 12, 0x4000);
+            if (next != src + (run << 14)) break;
+            run++;
+        }
+        vm_address_t to = vbase + (i << 14);
         vm_prot_t cur, max;
-        kern_return_t kr = vm_remap(mach_task_self(), &to, 0x4000, 0, VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
+        kern_return_t kr = vm_remap(mach_task_self(), &to, (vm_size_t)(run << 14), 0, VM_FLAGS_OVERWRITE,
+                                    mach_task_self(), (vm_address_t)src, FALSE, &cur, &max, VM_INHERIT_NONE);
         if (kr != KERN_SUCCESS) {
             free(pages);
             [self complain:[NSString stringWithFormat:@"surface %llu: page %llu remap failed (%d)", mapping, i, kr]];
             return nil;
         }
-        mapped++;
+        mapped += run;
+        i += run;
     }
     if (n > 4096) fprintf(stderr, "hengevm: pvg-metal: surface %llu: two-level page list, %llu/%llu pages mapped\n", mapping, mapped, n);
     surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
@@ -1241,18 +1327,39 @@ static const void *surface_phys(void *opaque, uint64_t pa, uint64_t length) {
     if (!plane) mapped_textures[@(h.mapping)] = o->object;
 }
 
+- (HvTaskTable *)taskTable:(uint32_t)task create:(BOOL)create {
+    if (task < PVG_TASK_ARR_MAX) {
+        HvTaskTable *t = task_arr[task];
+        if (!t && create) task_arr[task] = t = [HvTaskTable new];
+        return t;
+    }
+    NSNumber *key = @(task);
+    HvTaskTable *t = task_overflow[key];
+    if (!t && create) {
+        if (!task_overflow) task_overflow = [NSMutableDictionary new];
+        task_overflow[key] = t = [HvTaskTable new];
+    }
+    return t;
+}
+
+- (void)removeTask:(uint32_t)task {
+    if (task < PVG_TASK_ARR_MAX) task_arr[task] = nil;
+    else [task_overflow removeObjectForKey:@(task)];
+}
+
 - (HvObject *)object:(uint32_t)ref task:(uint32_t)task {
     if (!ref) return nil;
+    HvTaskTable *objs = [self taskTable:task create:YES];
+    HvObject *o = [objs objectForRef:ref];
+    int old_drv = hv_pvg_lite_old_driver(lite);
+    if (o && cur_exec_id && o->verified_exec == cur_exec_id && o->object && !o->follows && !old_drv) return o;
     uint64_t list = hv_pvg_lite_task_objects(lite, task);
     uint32_t e[3];
     if (!list || hv_pvg_lite_task_read(lite, task, list + (uint64_t)ref * 12, e, 12)) return nil;
-    NSMutableDictionary *objs = tasks[@(task)];
-    if (!objs) tasks[@(task)] = objs = [NSMutableDictionary new];
-    HvObject *o = objs[@(ref)];
     if (o && !memcmp(o->entry, e, 12)) {
         /* macOS 14's driver names a surface before it writes the surface's description: try again a while.
            And it reuses surface ids: a texture over a surface that has since been replaced is made again. */
-        BOOL replaced = o->object && (e[0] & 0xff) == OBJ_MAPPED_TEXTURE && hv_pvg_lite_old_driver(lite) &&
+        BOOL replaced = o->object && (e[0] & 0xff) == OBJ_MAPPED_TEXTURE && old_drv &&
                         o->surface != [self currentSurface:o->on_mapping];
         if (replaced) o->retries = 0;
         if ((!o->object || replaced) && (e[0] & 0xff) == OBJ_MAPPED_TEXTURE && o->retries < 600) {
@@ -1261,20 +1368,24 @@ static const void *surface_phys(void *opaque, uint64_t pa, uint64_t length) {
             HvObject *again = [HvObject new];
             memcpy(again->entry, e, 12);
             again->retries = tries;
-            objs[@(ref)] = again;
+            [objs setObject:again forRef:ref];
             uint64_t at = (uint64_t)e[2] << 32 | e[1];
             [self makeMappedTexture:again at:at task:task];
+            again->verified_exec = cur_exec_id;
             static int told;
             if (again->object && told++ < 30) fprintf(stderr, "hengevm: pvg-metal: task %u ref %u: texture made on try %u%s\n", task, ref, tries, replaced ? " (surface replaced)" : "");
             return again;
         }
-        if (!o->follows) return o;
+        if (!o->follows) {
+            o->verified_exec = cur_exec_id;
+            return o;
+        }
         if (o->follows->mapped) refresh_pages(self, task, o->follows);
         if (o->follows->generation == o->follows_generation) return o;
     }
     o = [HvObject new];
     memcpy(o->entry, e, 12);
-    objs[@(ref)] = o;
+    [objs setObject:o forRef:ref];
     uint32_t type = e[0] & 0xff, size = e[0] >> 8;
     uint64_t at = (uint64_t)e[2] << 32 | e[1];
     switch (type) {
@@ -1302,6 +1413,7 @@ static const void *surface_phys(void *opaque, uint64_t pa, uint64_t length) {
         break;
     }
     }
+    o->verified_exec = cur_exec_id;
     return o;
 }
 
@@ -1365,11 +1477,12 @@ static BOOL has_guest_pages(HvObject *o) {
     if (n < 8) return;
     uint32_t task = a[0], count = a[1];
     if (n < 8 + count * 4ull) return;
-    NSMutableDictionary *objs = tasks[@(task)];
+    HvTaskTable *objs = [self taskTable:task create:NO];
+    if (!objs) return;
     id<MTLCommandBuffer> cb = nil;
     id<MTLBlitCommandEncoder> blit = nil;
     for (uint32_t i = 0; i < count; i++) {
-        HvObject *o = objs[@(a[2 + i])];
+        HvObject *o = [objs objectForRef:a[2 + i]];
         if (!o || !o->guest_backed || !o->host_valid) continue;
         if (!cb) cb = [queue commandBuffer];
         [self page:o toGuest:YES task:task blit:&blit commandBuffer:cb];
@@ -1385,10 +1498,11 @@ static BOOL has_guest_pages(HvObject *o) {
 /* {task, count, {ref, host invalid, host valid, guest invalid, guest valid}}. */
 - (void)invalidate:(const uint32_t *)a length:(uint32_t)n {
     if (n < 8 || n < 8 + a[1] * 8ull) return;
-    NSMutableDictionary *objs = tasks[@(a[0])];
+    HvTaskTable *objs = [self taskTable:a[0] create:NO];
+    if (!objs) return;
     const uint8_t *e = (const uint8_t *)(a + 2);
     for (uint32_t i = 0; i < a[1]; i++, e += 8) {
-        HvObject *o = objs[@(*(const uint32_t *)e)];
+        HvObject *o = [objs objectForRef:*(const uint32_t *)e];
         if (!o) continue;
         if (e[6]) o->guest_stale = YES;
         if (e[7]) o->guest_stale = NO;
@@ -1534,13 +1648,14 @@ typedef struct {
 /* One serialized call. Tags are the guest's. */
 - (void)useHeaps:(const uint32_t *)refs count:(uint32_t)n task:(uint32_t)task encoder:(id)e stages:(int)stages {
     id<MTLHeap> __unsafe_unretained list[64];
-    NSMutableArray *keep = [NSMutableArray new];
+    id strong[64];
     uint32_t have = 0;
     for (uint32_t i = 0; i < n && have < 64; i++) {
         id heap = [self get:refs[i] task:task];
         if (!heap) continue;
-        [keep addObject:heap];
-        list[have++] = heap;
+        strong[have] = heap;
+        list[have] = strong[have];
+        have++;
     }
     if (!have) return;
     if (stages >= 0) [(id<MTLRenderCommandEncoder>)e useHeaps:list count:have stages:(MTLRenderStages)stages];
@@ -1731,13 +1846,14 @@ typedef struct {
         uint32_t count = U32(0);
         if (count > 256 || r.size < 8 + count * 4ull) break;
         __unsafe_unretained id<MTLResource> items[256];
-        NSMutableArray *keep = [NSMutableArray new];
+        id strong[256];
         uint32_t have = 0;
         for (uint32_t i = 0; i < count; i++) {
             id x = [self get:U32(8 + i * 4) task:task];
             if (!x || [x conformsToProtocol:@protocol(MTLHeap)]) continue;
-            [keep addObject:x];
-            items[have++] = x;
+            strong[have] = x;
+            items[have] = strong[have];
+            have++;
         }
         if (!have) break;
         if (tag == 135) [e useResources:items count:have usage:(MTLResourceUsage)U32(4)];
@@ -2235,12 +2351,16 @@ typedef struct {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = nil;
     BOOL sync_after = NO;
+    cur_exec_id = ++exec_seq;
     const int tally = pvg_env_get()->tally;
     for (uint32_t i = 0; i < nres; i++) {
         HvObject *o = [self object:res[i * 2] task:task];
         if (!o) continue;
         if (o->mapped) refresh_pages(self, task, o);
-        if (o->surface) sync_iosurface(o->surface);
+        if (o->surface && o->surface->last_sync_exec != cur_exec_id) {
+            o->surface->last_sync_exec = cur_exec_id;
+            sync_iosurface(o->surface);
+        }
         if (tally && (o->entry[0] & 0xff) == OBJ_MAPPED_TEXTURE) {
             static uint32_t seen[256];
             uint32_t f = res[i * 2 + 1] & 0xff, key = res[i * 2] & 0xff;
@@ -2270,9 +2390,14 @@ typedef struct {
         memcpy(&off, bufs + b * 16, 8);
         memcpy(&blen, bufs + b * 16 + 8, 8);
         if (blen > (64u << 20) || blen < 8) continue;
-        NSMutableData *copy = [NSMutableData dataWithLength:(NSUInteger)blen];
-        if (hv_pvg_lite_task_read(lite, task, off, copy.mutableBytes, (uint32_t)blen)) { [self complain:@"command buffer unreadable"]; continue; }
-        const uint8_t *p = copy.bytes, *end = p + blen;
+        if (blen > cmd_scratch_cap) {
+            uint8_t *nb = realloc(cmd_scratch, (size_t)blen);
+            if (!nb) continue;
+            cmd_scratch = nb;
+            cmd_scratch_cap = (size_t)blen;
+        }
+        if (hv_pvg_lite_task_read(lite, task, off, cmd_scratch, (uint32_t)blen)) { [self complain:@"command buffer unreadable"]; continue; }
+        const uint8_t *p = cmd_scratch, *end = p + blen;
         uint32_t seglen, info;
         memcpy(&seglen, p, 4), memcpy(&info, p + 4, 4);
         p += 8;
@@ -2341,6 +2466,7 @@ typedef struct {
         }
         [back endEncoding];
     }
+    cur_exec_id = 0;
     double t1 = now_seconds();
     [self commit:cb channel:ch stamp:stamp complete:YES];
     double t2 = now_seconds();
@@ -2820,7 +2946,7 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         r->worker = dispatch_queue_create("hengevm.pvg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         r->presenter = dispatch_queue_create("hengevm.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         r->screen_lock = OS_UNFAIR_LOCK_INIT;
-        r->tasks = [NSMutableDictionary new];
+        r->task_overflow = [NSMutableDictionary new];
         r->mapped_textures = [NSMutableDictionary new];
         r->surfaces = [NSMutableDictionary new];
         r->planar = [NSMutableDictionary new];
@@ -2872,7 +2998,9 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         /* GPU completions may have enqueued a final readback on the worker. */
         dispatch_sync(r->worker, ^{
             r->lite = NULL;
-            r->tasks = nil;
+            for (int ti = 0; ti < PVG_TASK_ARR_MAX; ti++) r->task_arr[ti] = nil;
+            r->task_overflow = nil;
+            free(r->cmd_scratch); r->cmd_scratch = NULL; r->cmd_scratch_cap = 0;
             r->surfaces = nil;
             r->mapped_textures = nil;
             r->planar = nil;
@@ -2918,7 +3046,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                     } else [r complain:[NSString stringWithFormat:@"command 0x37 of %u bytes: %u resources, %u buffers do not fit", n, nres, nbuf]];
                 } else if ((op == 0x25 || op == 0x28) && n >= 8) { /* {task, ref} or {task, tag, size, ref} */
                     uint32_t ref = op == 0x25 ? args[1] : (n >= 16 ? args[3] : 0);
-                    [r->tasks[@(args[0])] removeObjectForKey:@(ref)];
+                    [[r taskTable:args[0] create:NO] removeRef:ref];
                 } else if (op == 0x35 || op == 0x3e) {
                     [r synchronize:args length:n];
                 } else if (op == 0x34) {
@@ -2931,7 +3059,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                        flag in bit 0 (Apple's host: -[PGFIFO CmdDeleteTask] passes p[0] to deleteTaskID: as it is). Shifted here,
                        an ended process kept its objects and the next one given its id got its functions wherever an object-list
                        entry read the same: a vertex function in a fragment slot, and the GPU driver died (issue 102). */
-                    [r->tasks removeObjectForKey:@(args[0])];
+                    [r removeTask:args[0]];
                 } else {
                     hv_pvg_lite_command(lite, cmd, len);
                     if (op == 8 && n >= 16) {
@@ -3106,21 +3234,22 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
         dispatch_sync(r->worker, ^{});
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
         dispatch_sync(r->worker, ^{
-            id<MTLCommandBuffer> cb = nil;
-            id<MTLBlitCommandEncoder> blit = nil;
-            unsigned copied = 0;
-            for (NSNumber *task in r->tasks) {
-                NSMutableDictionary<NSNumber *, HvObject *> *objs = r->tasks[task];
-                for (NSNumber *ref in objs) {
-                    HvObject *o = objs[ref];
-                    if (!o->guest_backed || !o->host_valid || !o->guest_stale) continue;
-                    if (o->parent && o->parent->heap_whole) continue;
+            __block id<MTLCommandBuffer> cb = nil;
+            __block id<MTLBlitCommandEncoder> blit = nil;
+            __block unsigned copied = 0;
+            void (^quiesceTask)(uint32_t, HvTaskTable *) = ^(uint32_t tid, HvTaskTable *objs) {
+                if (!objs) return;
+                [objs forEachObject:^(HvObject *o) {
+                    if (!o->guest_backed || !o->host_valid || !o->guest_stale) return;
+                    if (o->parent && o->parent->heap_whole) return;
                     if (!cb) cb = [r->queue commandBuffer];
-                    [r page:o toGuest:YES task:task.unsignedIntValue blit:&blit commandBuffer:cb];
+                    [r page:o toGuest:YES task:tid blit:&blit commandBuffer:cb];
                     o->guest_stale = NO;
                     copied++;
-                }
-            }
+                }];
+            };
+            for (uint32_t ti = 0; ti < PVG_TASK_ARR_MAX; ti++) quiesceTask(ti, r->task_arr[ti]);
+            for (NSNumber *task in r->task_overflow) quiesceTask(task.unsignedIntValue, r->task_overflow[task]);
             [blit endEncoding];
             if (cb) {
                 [cb commit];

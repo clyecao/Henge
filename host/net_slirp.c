@@ -31,6 +31,7 @@
 
 typedef struct Frame {
     uint32_t len;
+    uint32_t cap;
     uint8_t *data;
 } Frame;
 
@@ -52,6 +53,8 @@ static HvVirtioNet *net;
 static HvMachine *machine;
 static Queue to_guest, to_host;
 static int wake_pipe[2] = {-1, -1};
+static _Atomic int wake_pipe_armed;
+static int rx_batch_pushed;
 static pthread_t network_thread;
 static int thread_started, queues_initialized;
 static _Atomic int stopping;
@@ -66,12 +69,28 @@ void hv_net_set_share_socket(const char *path) {
     snprintf(share_socket, sizeof share_socket, "%s", path ? path : "");
 }
 
+static void wake_net_thread(void) {
+    if (!atomic_exchange_explicit(&wake_pipe_armed, 1, memory_order_acq_rel)) {
+        char c = 0;
+        (void)!write(wake_pipe[1], &c, 1);
+    }
+}
+
 static int push(Queue *q, const uint8_t *data, uint32_t len) {
     pthread_mutex_lock(&q->mu);
     int ok = q->tail - q->head < QUEUE;
     if (ok) {
         Frame *f = &q->f[q->tail % QUEUE];
-        f->data = malloc(len);
+        if (f->cap < len) {
+            uint32_t ncap = len < 2048 ? 2048 : len;
+            uint8_t *nb = realloc(f->data, ncap);
+            if (!nb) {
+                pthread_mutex_unlock(&q->mu);
+                return 0;
+            }
+            f->data = nb;
+            f->cap = ncap;
+        }
         memcpy(f->data, data, len);
         f->len = len;
         q->tail++;
@@ -112,7 +131,7 @@ static slirp_ssize_t send_packet(const void *buf, size_t len, void *opaque) {
     (void)opaque;
     if (len > MAX_FRAME) return (slirp_ssize_t)len;
     log_frame("rx", buf, (uint32_t)len);
-    if (push(&to_guest, buf, (uint32_t)len)) hv_machine_wake(machine);
+    if (push(&to_guest, buf, (uint32_t)len)) rx_batch_pushed = 1;
     return (slirp_ssize_t)len;
 }
 
@@ -158,8 +177,7 @@ static void unregister_poll_socket(slirp_os_socket fd, void *opaque) {
 
 static void notify(void *opaque) {
     (void)opaque;
-    char c = 0;
-    (void)!write(wake_pipe[1], &c, 1);
+    wake_net_thread();
 }
 
 static int add_poll(slirp_os_socket fd, int events, void *opaque) {
@@ -218,6 +236,8 @@ static void *net_thread(void *unused) {
             char buf[64];
             while (read(wake_pipe[0], buf, sizeof buf) > 0) {}
         }
+        atomic_store_explicit(&wake_pipe_armed, 0, memory_order_release);
+        rx_batch_pushed = 0;
         slirp_pollfds_poll(slirp, r < 0, get_revents, NULL);
         now = now_ms();
         for (int i = 0; i < MAX_TIMERS; i++)
@@ -226,15 +246,21 @@ static void *net_thread(void *unused) {
                 slirp_handle_timer(slirp, timers[i].id, timers[i].cb_opaque);
             }
         /* What the guest sent since. */
+        static uint8_t tx_buf[MAX_FRAME];
         for (;;) {
+            uint32_t len = 0;
             pthread_mutex_lock(&to_host.mu);
-            Frame f = {0, NULL};
-            if (to_host.head != to_host.tail) f = to_host.f[to_host.head++ % QUEUE];
+            if (to_host.head != to_host.tail) {
+                Frame *f = &to_host.f[to_host.head % QUEUE];
+                len = f->len;
+                memcpy(tx_buf, f->data, len);
+                to_host.head++;
+            }
             pthread_mutex_unlock(&to_host.mu);
-            if (!f.data) break;
-            slirp_input(slirp, f.data, (int)f.len);
-            free(f.data);
+            if (!len) break;
+            slirp_input(slirp, tx_buf, (int)len);
         }
+        if (rx_batch_pushed) hv_machine_wake(machine);
     }
     return NULL;
 }
@@ -245,8 +271,7 @@ static void dns_send(const uint8_t *frame, uint32_t len, int guest) {
         log_frame("rx dns", frame, len);
         if (push(&to_guest, frame, len)) hv_machine_wake(machine);
     } else if (push(&to_host, frame, len)) {
-        char c = 0;
-        (void)!write(wake_pipe[1], &c, 1);
+        wake_net_thread();
     }
 }
 
@@ -256,27 +281,31 @@ static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
     hv_net_tx_frames++;
     log_frame("tx", frame, len);
     if (hv_dns_proxy_take(frame, len, dns_send)) return;
-    if (push(&to_host, frame, len)) {
-        char c = 0;
-        (void)!write(wake_pipe[1], &c, 1);
-    }
+    if (push(&to_host, frame, len)) wake_net_thread();
 }
 
 void hv_net_poll(void) {
     if (!net) return;
+    int any = 0;
     for (;;) {
         pthread_mutex_lock(&to_guest.mu);
-        Frame f = {0, NULL};
-        if (to_guest.head != to_guest.tail) f = to_guest.f[to_guest.head % QUEUE];
+        uint8_t *data = NULL;
+        uint32_t len = 0;
+        if (to_guest.head != to_guest.tail) {
+            Frame *f = &to_guest.f[to_guest.head % QUEUE];
+            data = f->data;
+            len = f->len;
+        }
         pthread_mutex_unlock(&to_guest.mu);
-        if (!f.data) return;
-        if (!hv_virtio_net_receive(net, f.data, f.len)) return; /* no buffer posted yet: try again later */
+        if (!data) break;
+        if (!hv_virtio_net_receive_noirq(net, data, len)) break; /* no buffer posted yet: try again later */
         hv_net_rx_frames++;
+        any = 1;
         pthread_mutex_lock(&to_guest.mu);
         to_guest.head++;
         pthread_mutex_unlock(&to_guest.mu);
-        free(f.data);
     }
+    if (any) hv_virtio_net_irq(net);
 }
 
 int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
@@ -342,12 +371,13 @@ void hv_net_detach(void) {
         Queue *queues[] = {&to_guest, &to_host};
         for (int i = 0; i < 2; i++) {
             Queue *q = queues[i];
-            while (q->head != q->tail) free(q->f[q->head++ % QUEUE].data);
+            for (int k = 0; k < QUEUE; k++) free(q->f[k].data);
             pthread_mutex_destroy(&q->mu);
             memset(q, 0, sizeof *q);
         }
         queues_initialized = 0;
     }
+    atomic_store_explicit(&wake_pipe_armed, 0, memory_order_relaxed);
     for (int i = 0; i < 2; i++) {
         if (wake_pipe[i] >= 0) close(wake_pipe[i]);
         wake_pipe[i] = -1;

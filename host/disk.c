@@ -74,6 +74,61 @@ int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len) {
     return 0;
 }
 
+static int disk_iov(HvDisk *d, int fd, uint64_t off, const struct iovec *iov, int iovcnt, int write) {
+    if (iovcnt <= 0) return 0;
+    uint64_t total = 0;
+    for (int i = 0; i < iovcnt; i++) total += iov[i].iov_len;
+    if (off > d->size || total > d->size - off) return -1;
+    struct iovec local[128];
+    if (iovcnt == 1) {
+        return write ? hv_disk_write(d, off, iov[0].iov_base, iov[0].iov_len)
+                     : hv_disk_read(d, off, iov[0].iov_base, iov[0].iov_len);
+    }
+    int idx = 0;
+    size_t skip = 0;
+    while (idx < iovcnt) {
+        int n = 0;
+        uint64_t chunk = 0;
+        while (idx + n < iovcnt && n < 128) {
+            size_t len = iov[idx + n].iov_len - (n == 0 ? skip : 0);
+            if (chunk && chunk + len > DISK_IO_CHUNK) break;
+            if (len > DISK_IO_CHUNK) len = DISK_IO_CHUNK;
+            local[n].iov_base = (uint8_t *)iov[idx + n].iov_base + (n == 0 ? skip : 0);
+            local[n].iov_len = len;
+            chunk += len;
+            n++;
+            if (chunk >= DISK_IO_CHUNK) break;
+        }
+        ssize_t got = write ? pwritev(fd, local, n, (off_t)(d->offset + off))
+                            : preadv(fd, local, n, (off_t)(d->offset + off));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -1;
+        off += (uint64_t)got;
+        size_t adv = (size_t)got;
+        while (adv && idx < iovcnt) {
+            size_t rem = iov[idx].iov_len - skip;
+            if (adv >= rem) {
+                adv -= rem;
+                idx++;
+                skip = 0;
+            } else {
+                skip += adv;
+                adv = 0;
+            }
+        }
+    }
+    return 0;
+}
+
+int hv_disk_readv(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt) {
+    return disk_iov(d, d->fd, off, iov, iovcnt, 0);
+}
+
+int hv_disk_writev(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt) {
+    if (d->readonly) return -1;
+    return disk_iov(d, d->wfd >= 0 ? d->wfd : d->fd, off, iov, iovcnt, 1);
+}
+
 int hv_disk_zero(HvDisk *d, uint64_t off, uint64_t len) {
     static const uint8_t zeros[64 << 10];
     if (d->readonly || off > d->size || len > d->size - off) return -1;

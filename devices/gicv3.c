@@ -29,10 +29,6 @@ static int pending(HvGic *g, int c, int i) {
     return F(g, c, latch, i) || (!F(g, c, edge, i) && F(g, c, level, i));
 }
 
-static int group_enabled(HvGic *g, int c, int grp) {
-    return grp ? (g->ctlr & GICD_CTLR_EN_GRP1) && (g->cpu[c].igrpen1 & 1) : (g->ctlr & GICD_CTLR_EN_GRP0) && (g->cpu[c].igrpen0 & 1);
-}
-
 static int running_priority(HvGic *g, int c) {
     return g->cpu[c].depth ? g->cpu[c].stack[g->cpu[c].depth - 1].prio : IDLE_PRIORITY;
 }
@@ -45,16 +41,27 @@ static int target_of(HvGic *g, int i) {
     return c < ncpus(g) ? c : 0;
 }
 
+static inline void set_bit32(uint32_t *m, int i, int v) {
+    if (v) *m |= 1u << i;
+    else *m &= ~(1u << i);
+}
+
 /* CPU c's highest-priority pending interrupt; with `masked`, only one PMR and the running priority let through. */
 static int hppi(HvGic *g, int c, int masked) {
     int best = SPURIOUS, best_prio = 0x100;
-    /* SGIs and PPIs, then only the SPIs that are enabled: there are 256 of them and a few are in use. */
-    for (int i = 0; i < 32; i++) {
-        if (!F(g, c, enabled, i) || F(g, c, active, i) || !pending(g, c, i)) continue;
-        if (!group_enabled(g, c, F(g, c, group, i))) continue;
-        if (F(g, c, priority, i) < best_prio) {
+    HvGicCpu *k = &g->cpu[c];
+    int g0_en = (g->ctlr & GICD_CTLR_EN_GRP0) && (k->igrpen0 & 1);
+    int g1_en = (g->ctlr & GICD_CTLR_EN_GRP1) && (k->igrpen1 & 1);
+    /* SGIs and PPIs via 32-bit bitmasks, then only enabled SPIs. */
+    uint32_t gmask = (g1_en ? k->group_mask : 0u) | (g0_en ? ~k->group_mask : 0u);
+    uint32_t pend = k->latch_mask | (~k->edge_mask & k->level_mask);
+    uint32_t elig = k->enabled_mask & ~k->active_mask & pend & gmask;
+    while (elig) {
+        int i = __builtin_ctz(elig);
+        elig &= elig - 1;
+        if (k->priority[i] < best_prio) {
             best = i;
-            best_prio = F(g, c, priority, i);
+            best_prio = k->priority[i];
         }
     }
     for (int w = 0; w < (HV_GIC_NUM_IRQS + 63) / 64; w++)
@@ -63,27 +70,30 @@ static int hppi(HvGic *g, int c, int masked) {
             if (i < 32 || i >= HV_GIC_NUM_IRQS) continue;
             if (!g->enabled[i] || g->active[i] || !pending(g, c, i)) continue;
             if (target_of(g, i) != c) continue;
-            if (!group_enabled(g, c, g->group[i])) continue;
+            if (!(g->group[i] ? g1_en : g0_en)) continue;
             if (g->priority[i] < best_prio) {
                 best = i;
                 best_prio = g->priority[i];
             }
         }
     if (best == SPURIOUS) return SPURIOUS;
-    if (masked && (best_prio >= (int)(g->cpu[c].pmr & 0xff) || best_prio >= running_priority(g, c))) return SPURIOUS;
+    if (masked && (best_prio >= (int)(k->pmr & 0xff) || best_prio >= running_priority(g, c))) return SPURIOUS;
     return best;
 }
 
+static void update_cpu(HvGic *g, int c) {
+    if (c < 0 || c >= ncpus(g)) return;
+    int i = hppi(g, c, 1);
+    HvPerCpu *p = &g->m->percpu[c];
+    int irq = i != SPURIOUS && F(g, c, group, i) == 1, fiq = i != SPURIOUS && F(g, c, group, i) == 0;
+    int raised = (irq && !p->irq_line) || (fiq && !p->fiq_line);
+    p->irq_line = irq;
+    p->fiq_line = fiq;
+    if (raised && g->m->cpus[c] && g->m->ncpus > 1) hv_cpu_wake(g->m->cpus[c]); /* it may be asleep in WFI, or running */
+}
+
 static void hv_gicv3_update_body(HvGic *g) {
-    for (int c = 0; c < ncpus(g); c++) {
-        int i = hppi(g, c, 1);
-        HvPerCpu *p = &g->m->percpu[c];
-        int irq = i != SPURIOUS && F(g, c, group, i) == 1, fiq = i != SPURIOUS && F(g, c, group, i) == 0;
-        int raised = (irq && !p->irq_line) || (fiq && !p->fiq_line);
-        p->irq_line = irq;
-        p->fiq_line = fiq;
-        if (raised && g->m->cpus[c] && g->m->ncpus > 1) hv_cpu_wake(g->m->cpus[c]); /* it may be asleep in WFI, or running */
-    }
+    for (int c = 0; c < ncpus(g); c++) update_cpu(g, c);
 }
 
 static void hv_gicv3_set_irq_body(HvGic *g, int intid, int level) {
@@ -92,7 +102,7 @@ static void hv_gicv3_set_irq_body(HvGic *g, int intid, int level) {
     if (g->level[intid] == level) return; /* nothing changed: skip the rescan */
     if (g->edge[intid] && level) g->latch[intid] = 1;
     g->level[intid] = (uint8_t)level;
-    hv_gicv3_update(g);
+    update_cpu(g, target_of(g, intid));
 }
 
 static void hv_gicv3_set_ppi_body(HvGic *g, int c, int intid, int level) {
@@ -100,15 +110,19 @@ static void hv_gicv3_set_ppi_body(HvGic *g, int c, int intid, int level) {
     HvGicCpu *k = &g->cpu[c];
     level = level != 0;
     if (k->level[intid] == level) return; /* the timer re-asserts every tick */
-    if (k->edge[intid] && level) k->latch[intid] = 1;
+    if (k->edge[intid] && level) {
+        k->latch[intid] = 1;
+        k->latch_mask |= 1u << intid;
+    }
     k->level[intid] = (uint8_t)level;
-    hv_gicv3_update(g);
+    set_bit32(&k->level_mask, intid, level);
+    update_cpu(g, c);
 }
 
 static void hv_gicv3_pend_body(HvGic *g, int intid) {
     if (intid < 32 || intid >= HV_GIC_NUM_IRQS) return;
     g->latch[intid] = 1;
-    hv_gicv3_update(g);
+    update_cpu(g, target_of(g, intid));
 }
 
 /* ---- the CPU interface ---- */
@@ -119,8 +133,12 @@ static uint64_t acknowledge(HvGic *g, int c, int grp) {
     F(g, c, active, i) = 1;
     F(g, c, latch, i) = 0;
     HvGicCpu *k = &g->cpu[c];
+    if (i < 32) {
+        k->active_mask |= 1u << i;
+        k->latch_mask &= ~(1u << i);
+    }
     if (k->depth < 32) k->stack[k->depth++] = (HvGicActive){(uint16_t)i, F(g, c, priority, i), (uint8_t)grp};
-    hv_gicv3_update(g);
+    update_cpu(g, c);
     return (uint64_t)i;
 }
 
@@ -128,8 +146,15 @@ static void end_of_interrupt(HvGic *g, int c, int intid) {
     if (intid >= HV_GIC_NUM_IRQS) return;
     HvGicCpu *k = &g->cpu[c];
     if (k->depth) k->depth--; /* priority drop: the most recent acknowledge */
-    if (!(k->icc_ctlr & 2)) F(g, c, active, intid) = 0; /* EOImode 0 also deactivates */
-    hv_gicv3_update(g);
+    if (!(k->icc_ctlr & 2)) {
+        F(g, c, active, intid) = 0; /* EOImode 0 also deactivates */
+        if (intid < 32) k->active_mask &= ~(1u << intid);
+    }
+    update_cpu(g, c);
+    if (intid >= 32) {
+        int tc = target_of(g, intid);
+        if (tc != c) update_cpu(g, tc);
+    }
 }
 
 static uint64_t icc_read_body(HvMachine *m, HvCpu *cpu, uint32_t reg) {
@@ -165,18 +190,28 @@ static void icc_write_body(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
     int c = (int)cpu->index;
     HvGicCpu *k = &g->cpu[c];
     switch (reg) {
-    case R(3, 0, 4, 6, 0): k->pmr = v & 0xff; break;
-    case R(3, 0, 12, 12, 1): case R(3, 0, 12, 8, 1): end_of_interrupt(g, c, (int)(v & 0xffffff)); break; /* EOIR1/0 */
-    case R(3, 0, 12, 11, 1):                                           /* DIR */
-        if ((v & 0xffffff) < HV_GIC_NUM_IRQS) F(g, c, active, (int)(v & 0xffffff)) = 0;
-        break;
-    case R(3, 0, 12, 8, 3): k->bpr0 = v & 7; break;
-    case R(3, 0, 12, 12, 3): k->bpr1 = v & 7; break;
-    case R(3, 0, 12, 12, 4): k->icc_ctlr = v & 3; break;              /* CBPR, EOImode */
-    case R(3, 0, 12, 12, 6): k->igrpen0 = v & 1; break;
-    case R(3, 0, 12, 12, 7): k->igrpen1 = v & 1; break;
-    case R(3, 0, 12, 8, 4): k->ap0r = (uint32_t)v; break;
-    case R(3, 0, 12, 9, 0): k->ap1r = (uint32_t)v; break;
+    case R(3, 0, 4, 6, 0): k->pmr = v & 0xff; update_cpu(g, c); return;
+    case R(3, 0, 12, 12, 1): case R(3, 0, 12, 8, 1): end_of_interrupt(g, c, (int)(v & 0xffffff)); return; /* EOIR1/0 */
+    case R(3, 0, 12, 11, 1): {                                         /* DIR */
+        int id = (int)(v & 0xffffff);
+        if (id < HV_GIC_NUM_IRQS) {
+            F(g, c, active, id) = 0;
+            if (id < 32) k->active_mask &= ~(1u << id);
+            update_cpu(g, c);
+            if (id >= 32) {
+                int tc = target_of(g, id);
+                if (tc != c) update_cpu(g, tc);
+            }
+        }
+        return;
+    }
+    case R(3, 0, 12, 8, 3): k->bpr0 = v & 7; update_cpu(g, c); return;
+    case R(3, 0, 12, 12, 3): k->bpr1 = v & 7; update_cpu(g, c); return;
+    case R(3, 0, 12, 12, 4): k->icc_ctlr = v & 3; update_cpu(g, c); return; /* CBPR, EOImode */
+    case R(3, 0, 12, 12, 6): k->igrpen0 = v & 1; update_cpu(g, c); return;
+    case R(3, 0, 12, 12, 7): k->igrpen1 = v & 1; update_cpu(g, c); return;
+    case R(3, 0, 12, 8, 4): k->ap0r = (uint32_t)v; update_cpu(g, c); return;
+    case R(3, 0, 12, 9, 0): k->ap1r = (uint32_t)v; update_cpu(g, c); return;
     case R(3, 0, 12, 11, 5): case R(3, 0, 12, 11, 6): case R(3, 0, 12, 11, 7): { /* SGI1R, ASGI1R, SGI0R */
         int intid = (v >> 24) & 0xf;
         int irm = (v >> 40) & 1;
@@ -185,13 +220,16 @@ static void icc_write_body(HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v) {
         for (int t = 0; t < ncpus(g); t++) {
             uint64_t mp = m->cpus[t] ? m->cpus[t]->mpidr & 0xffffff : (uint64_t)t;
             int hit = irm ? t != c : aff == (mp >> 8) && rs == (mp & 0xff) >> 4 && ((v >> (mp & 0xf)) & 1);
-            if (hit) g->cpu[t].latch[intid] = 1;
+            if (hit) {
+                g->cpu[t].latch[intid] = 1;
+                g->cpu[t].latch_mask |= 1u << intid;
+                update_cpu(g, t);
+            }
         }
-        break;
+        return;
     }
-    default: break;
+    default: return;
     }
-    hv_gicv3_update(g);
 }
 
 /* ---- MMIO: bitmap, byte and route registers shared by GICD and GICR ---- */
@@ -246,7 +284,9 @@ static void bank_write(HvGic *g, int c, uint32_t off, uint32_t v, uint32_t mask,
             int i = base + b;
             if (i - first >= count || !((mask >> (b * 2)) & 3)) continue;
             if (sgi_ppi && i < 16) continue; /* SGIs are always edge */
-            F(g, c, edge, i) = (v >> (b * 2 + 1)) & 1;
+            uint8_t ev = (v >> (b * 2 + 1)) & 1;
+            F(g, c, edge, i) = ev;
+            if (i < 32) set_bit32(&g->cpu[c].edge_mask, i, ev);
         }
         return;
     }
@@ -258,23 +298,48 @@ static void bank_write(HvGic *g, int c, uint32_t off, uint32_t v, uint32_t mask,
         if (!((mask >> b) & 1)) continue;
         int bit = (v >> b) & 1;
         switch (reg) {
-        case 0x080: F(g, c, group, i) = (uint8_t)bit; break;
+        case 0x080:
+            F(g, c, group, i) = (uint8_t)bit;
+            if (i < 32) set_bit32(&g->cpu[c].group_mask, i, bit);
+            break;
         case 0x100:
             if (bit) {
                 F(g, c, enabled, i) = 1;
-                if (i >= 32) g->spi_on[i / 64] |= 1ull << (i % 64);
+                if (i < 32) g->cpu[c].enabled_mask |= 1u << i;
+                else g->spi_on[i / 64] |= 1ull << (i % 64);
             }
             break;
         case 0x180:
             if (bit) {
                 F(g, c, enabled, i) = 0;
-                if (i >= 32) g->spi_on[i / 64] &= ~(1ull << (i % 64));
+                if (i < 32) g->cpu[c].enabled_mask &= ~(1u << i);
+                else g->spi_on[i / 64] &= ~(1ull << (i % 64));
             }
             break;
-        case 0x200: if (bit) F(g, c, latch, i) = 1; break;
-        case 0x280: if (bit) F(g, c, latch, i) = 0; break;
-        case 0x300: if (bit) F(g, c, active, i) = 1; break;
-        case 0x380: if (bit) F(g, c, active, i) = 0; break;
+        case 0x200:
+            if (bit) {
+                F(g, c, latch, i) = 1;
+                if (i < 32) g->cpu[c].latch_mask |= 1u << i;
+            }
+            break;
+        case 0x280:
+            if (bit) {
+                F(g, c, latch, i) = 0;
+                if (i < 32) g->cpu[c].latch_mask &= ~(1u << i);
+            }
+            break;
+        case 0x300:
+            if (bit) {
+                F(g, c, active, i) = 1;
+                if (i < 32) g->cpu[c].active_mask |= 1u << i;
+            }
+            break;
+        case 0x380:
+            if (bit) {
+                F(g, c, active, i) = 0;
+                if (i < 32) g->cpu[c].active_mask &= ~(1u << i);
+            }
+            break;
         case 0xd00: F(g, c, grpmod, i) = (uint8_t)bit; break;
         default: break;
         }
@@ -329,7 +394,7 @@ static void dist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned siz
     } else if (a >= 0x80 && a < 0x1000) {
         if (!bank0(a)) bank_write(g, 0, a, word, mask, 0, HV_GIC_NUM_IRQS, 0);
     }
-    hv_gicv3_update(g);
+    hv_gicv3_update_body(g);
 }
 
 /* One redistributor per CPU, 128 KB apart: RD_base at 0, SGI_base at 0x10000. */
@@ -375,7 +440,7 @@ static void redist_write_body(void *opaque, uint64_t off, uint64_t v, unsigned s
     uint32_t a = (uint32_t)(off - 0x10000) & ~3u, mask = size_mask(off, size);
     uint32_t word = (uint32_t)(v << ((off & 3) * 8));
     if (a >= 0x80 && a < 0x1000 && bank0(a)) bank_write(g, c, a, word, mask, 0, 32, 1);
-    hv_gicv3_update(g);
+    update_cpu(g, c);
 }
 
 /* Every way in takes the GIC's own lock (recursive: the bodies call hv_gicv3_update).
@@ -457,6 +522,7 @@ HvGic *hv_gicv3_create(HvMachine *m, uint64_t dist_pa, uint64_t redist_pa) {
     g->m = m;
     for (int c = 0; c < HV_MAX_CPUS; c++) {
         g->cpu[c].waker = 6; /* ProcessorSleep and ChildrenAsleep until the guest wakes it */
+        g->cpu[c].edge_mask = 0xffffu;
         for (int i = 0; i < 16; i++) g->cpu[c].edge[i] = 1;
     }
     m->gic = g;

@@ -32,6 +32,9 @@
    segments of one direction, skipping `off` bytes of them, `len` bytes in all.
    Returns 0, or -1 on a host error or a buffer outside guest RAM. */
 static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t off, uint64_t disk_off, uint32_t len) {
+    struct iovec iov[HV_VIRTQ_MAX_SEGS];
+    uint64_t pas[HV_VIRTQ_MAX_SEGS];
+    int niov = 0;
     for (int s = 0; s < e->nseg && len; s++) {
         const HvVirtqSeg *g = &e->seg[s];
         if (g->write != writable) continue;
@@ -43,14 +46,21 @@ static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t o
         if (n > len) n = len;
         void *p = hv_phys_ptr(b->vio.m, g->addr + off, n);
         if (!p) return -1;
-        int r = writable ? hv_disk_read(b->disk, disk_off, p, n) : hv_disk_write(b->disk, disk_off, p, n);
-        if (writable && r == 0) hv_dma_written(b->vio.m, g->addr + off, n);
-        if (r != 0) return -1;
-        disk_off += n;
+        iov[niov].iov_base = p;
+        iov[niov].iov_len = n;
+        pas[niov] = g->addr + off;
+        niov++;
         len -= n;
         off = 0;
     }
-    return len ? -1 : 0;
+    if (len) return -1;
+    if (!niov) return 0;
+    int r = writable ? hv_disk_readv(b->disk, disk_off, iov, niov) : hv_disk_writev(b->disk, disk_off, iov, niov);
+    if (r != 0) return -1;
+    if (writable) {
+        for (int i = 0; i < niov; i++) hv_dma_written(b->vio.m, pas[i], iov[i].iov_len);
+    }
+    return 0;
 }
 
 static uint32_t readable(const HvVirtqElem *e) {
@@ -181,9 +191,10 @@ static void *worker(void *opaque) {
         pthread_mutex_lock(&b->mu);
         __atomic_store_n(&r->done, 1, __ATOMIC_RELEASE);
         b->inflight--;
+        int wake_done = b->fence && b->inflight == 0;
         if (fence) b->fence = 0;
         __atomic_add_fetch(&b->completed, 1, __ATOMIC_RELEASE);
-        pthread_cond_broadcast(&b->done_cv);
+        if (wake_done) pthread_cond_broadcast(&b->done_cv);
         if (fence) pthread_cond_broadcast(&b->cv);
         pthread_mutex_unlock(&b->mu);
         hv_machine_wake(b->vio.m);
@@ -194,9 +205,10 @@ static void *worker(void *opaque) {
 /* CPU thread: hand everything the driver made available to the worker, while the ring has room. */
 static void notify(HvVirtio *v, int q) {
     HvVirtioBlk *b = v->dev;
-    int any = 0;
-    while (b->submitted - b->published < HV_VBLK_RING) {
-        HvVblkReq *r = &b->ring[b->submitted % HV_VBLK_RING];
+    uint32_t sub = b->submitted;
+    uint32_t added = 0;
+    while (sub - b->published < HV_VBLK_RING) {
+        HvVblkReq *r = &b->ring[sub % HV_VBLK_RING];
         int got = hv_virtq_pop(v, q, &r->e);
         if (got < 0) {
             /* A chain this model cannot follow (too many segments, or outside
@@ -211,12 +223,16 @@ static void notify(HvVirtio *v, int q) {
         }
         if (got == 0) break;
         r->q = q;
-        pthread_mutex_lock(&b->mu);
-        __atomic_store_n(&b->submitted, b->submitted + 1, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&b->mu);
-        any = 1;
+        sub++;
+        added++;
     }
-    if (any) pthread_cond_broadcast(&b->cv);
+    if (added) {
+        pthread_mutex_lock(&b->mu);
+        __atomic_store_n(&b->submitted, sub, __ATOMIC_RELEASE);
+        if (added == 1) pthread_cond_signal(&b->cv);
+        else pthread_cond_broadcast(&b->cv);
+        pthread_mutex_unlock(&b->mu);
+    }
 }
 
 void hv_virtio_blk_drain(HvVirtioBlk *b) {

@@ -560,6 +560,7 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
     bad |= r_section(r, TAG('A', 'V', 'P', 'R'), hv_vmapple_avp_regs(b->sealed), 0x10000);
     bad |= r_section(r, TAG('P', 'C', 'I', 'E'), b->pcie->line_count, sizeof b->pcie->line_count);
     bad |= load_pci(r, TAG('P', 'C', 'I', 'E'), &b->pcie->bridge);
+    b->pcie->bars_dirty = 1;
     if (bad) return -1;
     if (b->root_blk && load_virtio(r, VBLK, &b->root_blk->vio)) return -1;
     if (b->aux_blk && load_virtio(r, VBLK, &b->aux_blk->vio)) return -1;

@@ -89,7 +89,10 @@ void hv_evict_blocks(HvMachine *m) {
             hv_ijc_reset(m->cpus[i], 0);
             hv_ijc_reset(m->cpus[i], 1);
             hv_ret_clear(m->cpus[i]);
-            memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
+            /* Preserve surviving blocks in the per-CPU front cache (keeps ~7/8 warm across evictions). */
+            __typeof__(m->percpu[i].jc[0]) *jc = m->percpu[i].jc;
+            for (size_t k = 0; k < (1u << HV_JC_BITS); k++)
+                if (jc[k].b && GONE(jc[k].b->code)) jc[k].va = 0, jc[k].b = NULL;
         }
     /* Phase 0: drop only the blocks in the evicted segment and unlink them from the hash table. */
     uint32_t dropped = 0;

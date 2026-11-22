@@ -19,6 +19,7 @@ typedef struct HvGicActive {
 /* One CPU's redistributor (its SGIs and PPIs) and CPU interface. */
 typedef struct HvGicCpu {
     uint8_t group[32], grpmod[32], enabled[32], latch[32], level[32], active[32], priority[32], edge[32];
+    uint32_t group_mask, enabled_mask, latch_mask, level_mask, active_mask, edge_mask;
     uint32_t waker;
     uint64_t pmr, bpr0, bpr1, icc_ctlr, igrpen0, igrpen1, sre;
     uint64_t ap0r, ap1r;         /* active priority bits, one per priority level >> 3 */

@@ -91,19 +91,46 @@ void hv_jit_finish(HvJitRegion *region, uint32_t *start, size_t words) {
     if (start && words) sys_icache_invalidate(start, words * sizeof(uint32_t));
 }
 
+static int cmp_uintptr(const void *a, const void *b) {
+    uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
+    return (x > y) - (x < y);
+}
+
 void hv_jit_finish_words(HvJitRegion *region, uint32_t *const *words, size_t n) {
     (void)region;
 #if TARGET_OS_OSX
     if (!region->rw_diff) pthread_jit_write_protect_np(1);
 #endif
+    if (!n) return;
     __asm__ volatile("dsb ish" ::: "memory");
+    if (n >= 32) {
+        uintptr_t stack_lines[256];
+        uintptr_t *lines = n <= 256 ? stack_lines : malloc(n * sizeof *lines);
+        if (lines) {
+            for (size_t k = 0; k < n; k++) lines[k] = (uintptr_t)words[k] & ~(uintptr_t)63;
+            qsort(lines, n, sizeof *lines, cmp_uintptr);
+            uintptr_t last = 0;
+            size_t issued = 0;
+            for (size_t k = 0; k < n; k++) {
+                uintptr_t a = lines[k];
+                if (a == last) continue;
+                last = a;
+                __asm__ volatile("ic ivau, %0" ::"r"(a) : "memory");
+                if (++issued % 20 == 0) __asm__ volatile("dsb ish" ::: "memory");
+            }
+            if (lines != stack_lines) free(lines);
+            __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+            return;
+        }
+    }
     uintptr_t last = 0;
+    size_t issued = 0;
     for (size_t k = 0; k < n; k++) {
         uintptr_t a = (uintptr_t)words[k] & ~(uintptr_t)63;
         if (a == last) continue;
         last = a;
         __asm__ volatile("ic ivau, %0" ::"r"(a) : "memory");
-        if (k % 20 == 19) __asm__ volatile("dsb ish" ::: "memory"); /* as sys_icache_invalidate does, for the CPUs that need it */
+        if (++issued % 20 == 0) __asm__ volatile("dsb ish" ::: "memory"); /* as sys_icache_invalidate does, for the CPUs that need it */
     }
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
 }
