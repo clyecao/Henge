@@ -64,9 +64,7 @@
 .endm
 
 // Uses x0 as a temporary, so x0 must already be saved.
-.macro SAVE_FLAGS_FP
-    mrs x0, nzcv
-    str x0, [x28, #CPU_NZCV]
+.macro SAVE_Q0_Q31
     stp q0, q1, [x28, #320]
     stp q2, q3, [x28, #352]
     stp q4, q5, [x28, #384]
@@ -83,6 +81,12 @@
     stp q26, q27, [x28, #736]
     stp q28, q29, [x28, #768]
     stp q30, q31, [x28, #800]
+.endm
+
+.macro SAVE_FLAGS_FP
+    mrs x0, nzcv
+    str x0, [x28, #CPU_NZCV]
+    SAVE_Q0_Q31
 .endm
 
 // Uses x0 and x1 as temporaries. FPCR and FPSR are not here: reading or writing
@@ -150,9 +154,8 @@ _hv_enter:
     ldr x0, [x28, #CPU_SP]
     mov sp, x0
     ldr x0, [x28, #0]
-    // Another CPU may have just written the block: its writes and cache
-    // invalidation are done, but this core must not run what it fetched before.
-    isb
+    // Pipeline sync (isb) is executed conditionally in C (hv_jit_sync_block) when
+    // entering a block published by another CPU since our last ISB.
     br x15
 
 _hv_exit:
@@ -180,7 +183,6 @@ Lrestore_host:
 _hv_helper_entry:
     // Guest x0, x1 and x30 are saved; x0 = HvHelperInfo *, x30 = resume address.
     str x30, [x28, #CPU_HELPER_RET]
-    str x30, [x28, #CPU_HELPER_FROM]
     mov x1, x0
     SAVE_X2_X29
     // The guest's SP into the HvCpu (C reads and changes it: exceptions, SPSel), the host's stack back.
@@ -191,24 +193,48 @@ _hv_helper_entry:
     SAVE_FLAGS_FP
     mov x0, x28
     bl _hv_helper
+Lhelper_done:
     cbnz w0, Lrestore_host
-    ldr x15, [x28, #CPU_HELPER_RET]
-    ldr x0, [x28, #CPU_HELPER_FROM]
-    eor x15, x15, x0
     LOAD_FLAGS_FP
     LOAD_X1_X30
     ldr x0, [x28, #CPU_SP]
     mov sp, x0
-    // Back into the block, or (after an SVC or ERET) to the start of the next
-    // one, which wants guest x0 live as well; host x15 is scratch.
-    cbnz x15, 1f
     ldr x15, [x28, #CPU_HELPER_RET]
     ldr x0, [x28]
     ret x15
-1:  ldr x15, [x28, #CPU_HELPER_RET]
+
+// Lightweight helper entry for scalar helpers (SVC, ERET, PAC HVC, MRS, simple MSR, CLREX):
+// skips saving/restoring q0..q31 (1 KB traffic) unless leaving or falling back to full _hv_helper.
+_hv_helper_light_entry:
+    stp x0, x1, [x28]
+    str x30, [x28, #CPU_HELPER_RET]
+    mov x1, x6
+    SAVE_X2_X29
+    mov x19, x6                    // callee-saved across C; guest x19 is already in [x28, #152]
+    mov x2, sp
+    str x2, [x28, #CPU_SP]
+    ldr x2, [x28, #CPU_HOST_SP]
+    mov sp, x2
+    mrs x0, nzcv
+    str x0, [x28, #CPU_NZCV]
+    mov x0, x28
+    bl _hv_helper_light
+    cbnz w0, 5f
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    LOAD_X1_X30
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x15, [x28, #CPU_HELPER_RET]
     ldr x0, [x28]
-    isb                           // the next block may be one another CPU just wrote (see hv_enter)
     ret x15
+5:  SAVE_Q0_Q31
+    cmp w0, #1
+    b.eq Lrestore_host
+    mov x0, x28
+    mov x1, x19
+    bl _hv_helper
+    b Lhelper_done
 
 // Shared tails of translated code, so each call site is a few words (the
 // stub's data follows its blr; blocks reach these through HvCpu, not BL, since
@@ -219,9 +245,11 @@ _hv_helper_entry:
 // reloads guest x0). Everything that goes back to the block goes by RET, popping what
 // the BLR pushed on the CPU's own stack of return addresses.
 _hv_helper_thunk:
+    // Scalar helpers marked with HV_OP_LIGHT (bit 7) try the no-SIMD fast path first.
+    ldr w15, [x6, #12]
+    tbnz w15, #7, _hv_helper_light_entry
     // A memory access whose op word names refill flags (bits 18..8): try the
     // light TLB refill (hv_tlb_refill) with x7 = the address before the helper.
-    ldr w15, [x6, #12]
     ubfx w15, w15, #8, #11
     cbz w15, 3f
     str x30, [x28, #CPU_REFILL_RET]
@@ -331,7 +359,6 @@ _hv_ijc_thunk:
     ldr x7, [x28, #0x130]
     ldr x30, [x28, #240]
     cbz x6, 1f
-    isb                           // a block found in the hash may be one another CPU just wrote
     ret x6
 1:  ldr x15, [x28, #CPU_REFILL_RET]
     add x15, x15, #4
@@ -408,7 +435,6 @@ _hv_xjump_thunk:
     ldr x30, [x28, #240]
     ldr x7, [x28, #CPU_REFILL_RET]
     cbz x6, 3f
-    isb                           // as in hv_ijc_thunk
     br x6
 3:  stp x0, x1, [x28]             // leave with pc = the target (and the guest's x30: hv_exit saves it)
     ldr x0, [x7, #8]

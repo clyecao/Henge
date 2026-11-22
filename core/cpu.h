@@ -141,6 +141,13 @@ typedef struct HvCpu {
 #define HV_KERNEL_FILLS 4096
     uint16_t kernel_fills[HV_KERNEL_FILLS];
     uint32_t nkernel_fills;
+    /* Per-table dirty bitmaps (1 bit per TLB slot + 64:1 L1 summary) so overflowed
+       TLB flushes clear only touched slots instead of memsetting 2 MB. */
+    uint64_t tlb_dirty[3][HV_TLB_SIZE / 64];
+    uint64_t tlb_dirty_l1[3][4];
+    uint8_t tlb_dirty_all;
+    /* Highest machine jit_publish_seq this CPU has executed an ISB after. */
+    uint64_t seen_publish_seq;
     /* ASIDs given a user id since the user half was last started over: that drop clears just these. */
 #define HV_ASID_LOG 512
     uint16_t asid_log[HV_ASID_LOG];

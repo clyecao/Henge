@@ -51,6 +51,7 @@ typedef struct HvBlock {
     uint32_t *code;
     struct HvBlock *next;
     uint32_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
+    uint64_t publish_seq; /* machine jit_publish_seq when published (for conditional ISB) */
 } HvBlock;
 
 #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
@@ -146,11 +147,14 @@ typedef struct HvStats {
    (here or from another CPU) bumps gen; a stash whose gen moved is dropped. */
 #define HV_STASHES 8
 #define HV_STASH_CAP 1024
+#define HV_STASH_BLOOM_WORDS 128 /* 8192-bit Bloom filter over stashed page VAs */
 typedef struct HvTlbStash {
     uint64_t ttbr0;      /* the address space (0: empty); read by other CPUs */
     uint32_t gen;        /* bumped by TLBIs (atomic) */
     uint32_t saved_gen;  /* gen when the entries were saved */
     uint32_t n;
+    uint32_t bloom_valid; /* non-zero when bloom[] covers all n entries */
+    uint64_t bloom[HV_STASH_BLOOM_WORDS];
     uint64_t used;       /* for replacing the least recently saved */
     uint16_t *slot;      /* slot << 2 | table, as user_fills */
     HvTlbEntry *ent;
@@ -246,6 +250,9 @@ typedef struct HvMachine {
     void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */
     uint64_t stop_pc2;   /* debugging: a second such place */
     uint32_t jit_gen;    /* full flushes so far, as blocks see them (HV_JIT_POISON checks) */
+    uint64_t jit_publish_seq; /* monotonic sequence bumped when any block is published */
+    int no_fast_resume;  /* cached HV_NO_FAST_RESUME */
+    int psci_log;        /* cached HV_PSCI_LOG */
     int gen_checks;
     int trace;           /* print every block entered */
     int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
@@ -325,6 +332,16 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
     for (HvBlock *b = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE))
         if (b->va == va && b->pa == pa && b->flags == flags && b->gen == gen) return b;
     return NULL;
+}
+
+/* Synchronize the instruction pipeline only when entering a block published by
+   another CPU after this CPU's last ISB (eliminates ~99% of ISBs in enter.S). */
+static inline void hv_jit_sync_block(HvCpu *cpu, const HvBlock *b) {
+    if (b->maker != cpu->index + 1 && b->publish_seq > cpu->seen_publish_seq) {
+        uint64_t cur = __atomic_load_n(&cpu->m->jit_publish_seq, __ATOMIC_ACQUIRE);
+        __asm__ volatile("isb" ::: "memory");
+        cpu->seen_publish_seq = cur;
+    }
 }
 
 int hv_machine_init(HvMachine *m, size_t jit_bytes);

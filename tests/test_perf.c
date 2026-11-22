@@ -210,6 +210,7 @@ static void bench_mmu_tlb(void) {
             p1->stash[s].ent[k].exec_tag = HV_TLB_INVALID;
             p1->stash[s].ent[k].addend = (int64_t)((uintptr_t)ram - va);
         }
+        hv_tlb_stash_seal(&p1->stash[s]);
     }
 
     double t0 = now_ms();

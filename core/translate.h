@@ -26,6 +26,8 @@ enum {
     HV_OP_WFE,         /* waits for the exclusive monitor's word to change (or a request); the block carries on */
 };
 
+#define HV_OP_LIGHT 0x80u /* bit 7 in HvHelperInfo.op: try hv_helper_light before saving q0..q31 */
+
 #define HV_MAX_BLOCK_INSNS 128
 
 /* Translates guest code starting at b->va (b->pa, b->flags filled in) into the
