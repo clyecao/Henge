@@ -177,6 +177,8 @@ $(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
 	$(CC) $(CFLAGS) tools/hvsparse_main.c host/hvsparse.c -o $@
 
 # Block-level tests: test_X.c plus X_programs.S, run natively and through the JIT.
+$(B)/test_perf: tests/test_perf.c tests/perf_programs.S tests/harness.S tests/harness.h $(ENGINE) $(B)/gicv3.o
+	$(CC) $(CFLAGS) -Itests tests/test_perf.c tests/perf_programs.S tests/harness.S $(ENGINE) $(B)/gicv3.o -o $@
 $(B)/test_devices: tests/test_devices.c tests/devices_programs.S tests/harness.S tests/harness.h $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -Itests tests/test_devices.c tests/devices_programs.S tests/harness.S $(ENGINE) $(DEV) $(METAL_LIBS) -o $@
 # The device-tree identity rewrite, on crafted blobs (no machine needed).
@@ -188,8 +190,9 @@ $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $
 test: all test-engine
 
 # Engine and built-in service checks without the desktop restore tool or its external libraries.
-test-engine: $(TESTS) test-share test-microphone-preference
+test-engine: $(TESTS) $(B)/test_bench $(B)/test_perf test-share test-microphone-preference
 	@ulimit -s 65520; for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
+	@ulimit -s 65520; echo "== $(B)/test_bench"; $(B)/test_bench; echo "== $(B)/test_perf"; $(B)/test_perf
 
 test-code-cache: $(B)/test_jit_region $(B)/test_jit $(B)/test_jit_cache
 	$(B)/test_jit_region
