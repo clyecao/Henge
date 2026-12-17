@@ -26,7 +26,9 @@
 #include "audio_mac.h"
 #include "dispatch.h"
 #include "dt_fixup.h"
+#include "legacy_vmm.h"
 #include "net_slirp.h"
+#include "platform.h"
 #include "sysreg.h"
 
 static HvMachine m;
@@ -284,15 +286,35 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
-    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed, .mac_en0 = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01},
-                       .serial = c->serial, .model = c->model, .soc_name = c->soc_name};
+    uint8_t mac[6];
+    if (c->has_mac_en0) memcpy(mac, c->mac_en0, 6);
+    else hv_platform_mac_from_ecid(c->ecid, mac);
+    HvPlatformId id;
+    hv_platform_from_ecid(&id, c->ecid, mac, c->serial);
+    if (c->model && *c->model) hv_platform_model(&id, c->model);
+    if (c->product_name && *c->product_name)
+        snprintf(id.product_name, sizeof id.product_name, "%s", c->product_name);
+    if (c->soc_name && *c->soc_name)
+        snprintf(id.soc_name, sizeof id.soc_name, "%s", c->soc_name);
+    if (c->mlb && hv_platform_mlb_valid(c->mlb) && strncmp(c->mlb, id.serial, 5) == 0)
+        snprintf(id.mlb, sizeof id.mlb, "%s", c->mlb);
+    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
+                       .serial = id.serial, .model = id.model, .mlb = id.mlb, .soc_name = id.soc_name};
+    memcpy(cfg.mac_en0, mac, 6);
+    if (c->has_mac_en0) {
+        memcpy(cfg.mac_en1, mac, 6);
+        cfg.mac_en1[5] = (uint8_t)(mac[5] + 1);
+        memcpy(cfg.mac_wifi0, mac, 6);
+        cfg.mac_wifi0[5] = (uint8_t)(mac[5] + 2);
+        memcpy(cfg.mac_bt0, mac, 6);
+        cfg.mac_bt0[5] = (uint8_t)(mac[5] + 3);
+    }
     if (c->installer) cfg.run_installer1 = cfg.run_installer2 = 1;
     if (getenv("HV_RUN_INSTALLER")) { /* experiment: "a,b" for the two installer words */
         unsigned a = 0, b2 = 0;
         sscanf(getenv("HV_RUN_INSTALLER"), "%u,%u", &a, &b2);
         cfg.run_installer1 = a, cfg.run_installer2 = b2;
     }
-    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
     if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0) {
         if (board.ram == MAP_FAILED || board.rom == MAP_FAILED) {
             if (err && errlen) snprintf(err, errlen, "Cannot map the Mac's %s (%s). Quit Henge, reopen it and try less VM memory.",
@@ -303,7 +325,13 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     }
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     hv_vmapple_reset_cpu(&board);
-    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, c->product_name, c->model_id);
+    int account_compat = c->account_compat && !c->installer;
+    if (getenv("HV_ACCOUNT_COMPAT")) account_compat = !c->installer; /* bring-up and tests */
+    if (account_compat) hv_legacy_vmm_configure(&m);
+    hv_dt_fixup_set_identity(c->installer ? NULL : &id);
+    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM,
+                                                     c->product_name && *c->product_name ? c->product_name : id.product_name,
+                                                     c->model_id && *c->model_id ? c->model_id : id.model);
     if (dt_fixup_on) hv_dt_fixup_run();
     if (board.net && !c->no_net) {
         if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
@@ -340,6 +368,10 @@ void hv_vm_destroy(void) {
     net_on = 0;
     hv_audio_detach();
     hv_usb_probe_stop(board.vusb);
+    /* The identity scan reads guest RAM from its own thread: it must be gone
+       before the RAM is, even when the guest never drew a frame to stop it. */
+    hv_dt_fixup_join();
+    dt_fixup_on = 0;
     hv_vmapple_destroy(&board);
     hv_disk_close(&disk);
     hv_disk_close(&aux);

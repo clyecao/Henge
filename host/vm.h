@@ -25,7 +25,14 @@ typedef struct HvVmConfig {
        up in the device tree while iBoot runs, which hardcodes them (dt_fixup.c).
        model_id changes hw.model: experimental. Not applied to installer boots. */
     const char *serial, *model, *soc_name;
-    const char *product_name, *model_id;
+    const char *product_name, *model_id, *mlb;
+    uint8_t mac_en0[6];
+    int has_mac_en0;
+    /* Answer Apple's account, activation and cloud services as a real Mac instead of
+       a virtual one (host/legacy_vmm.c). Off unless the person has accepted the
+       warning that goes with it: it defeats a platform integrity signal and it is
+       plausibly a terms violation. Never on for an installer boot. */
+    int account_compat;
     /* JIT memory the host already has (iOS: granted by a debugger), or NULL to map it here. */
     void *jit_rx, *jit_rw;
     size_t jit_bytes;         /* 0: 768 MB */

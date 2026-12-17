@@ -32,6 +32,9 @@ import Foundation
 enum DiskGrowth { static let temporaryName = "disk.img.growing" }
 enum Device {
     static let isPad = false
+    static let marketingName = "iPad"
+    static let chipName: String? = nil
+    static func snappedModelIdentifier(forOS: String?) -> String { "iPad14,6" }
     static let suggestedRAMGB = 4
     static let performanceScreen = (width: 1280, height: 720)
     static let retinaScreen = (width: 1920, height: 1080)
@@ -43,7 +46,6 @@ func henge_make_aux(_ path: String) -> Int32 {
     FileManager.default.createFile(atPath: path, contents: Data()) ? 0 : -1
 }
 """
-source += block(machines, "struct VirtualMac:")
 source += "\n" + block(machines, "private struct MachineFile:")
 source += """
 final class Machines {
@@ -116,7 +118,8 @@ with tempfile.TemporaryDirectory(prefix="henge-disk-test-") as folder:
     swift = folder / "main.swift"
     swift.write_text(source)
     binary = folder / "check"
-    subprocess.run(["xcrun", "--sdk", "macosx", "swiftc", str(swift), "-o", str(binary)], check=True)
+    virtual_mac = ROOT / "ios/Henge/VirtualMac.swift"
+    subprocess.run(["xcrun", "--sdk", "macosx", "swiftc", str(swift), str(virtual_mac), "-o", str(binary)], check=True)
     data = folder / "machines"
     data.mkdir()
     subprocess.run([str(binary), str(data)], check=True)

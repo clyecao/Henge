@@ -10,9 +10,14 @@ struct MacSettingsView: View {
     @State private var growTo: Int?
     @State private var growthError: String?
     @State private var grewDisk = false
+    @State private var askingAboutAccount = false
     @AppStorage("henge.cpus") private var cpus = 4
 
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
+
+    private var accountSheet: some View {
+        AccountCompatibilitySheet { save() }
+    }
 
     var body: some View {
         ScrollView {
@@ -72,6 +77,99 @@ struct MacSettingsView: View {
                         }
                         Text("Reports \(Device.snappedModelIdentifier(forOS: mac.osName)) so this Mac shows a matching icon; the name stays \(Device.marketingName). Snaps to the newest \(Device.name) this macOS recognises. Experimental: macOS keys some hardware decisions off the model.")
                             .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    }
+                }
+                .padding(17)
+                .deskCard()
+
+                DeskHeading("Mac Hardware Identity")
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        ForEach(MacHardwareIdentity.presets) { preset in
+                            let selected = mac.resolvedModelID == preset.modelID && mac.resolvedProductName == preset.productName
+                            Button(preset.title) {
+                                mac.hardwareProductName = preset.productName
+                                mac.hardwareModelID = preset.modelID
+                                mac.hardwareBoardID = preset.boardID
+                                mac.hardwareChipName = preset.chipName
+                                mac.hardwareMLB = MacHardwareIdentity.generateMLB(serial: mac.resolvedSerial, boardID: preset.boardID)
+                                save()
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(selected ? Desk.accent : Desk.raised.opacity(0.6), in: Capsule())
+                            .foregroundStyle(selected ? Color.white : Desk.text)
+                        }
+                    }
+
+                    identityField(title: "Model Name", text: Binding(
+                        get: { mac.hardwareProductName ?? MacHardwareIdentity.defaultProductName },
+                        set: { mac.hardwareProductName = String($0.prefix(23)); save() }), monospaced: false)
+
+                    HStack(spacing: 10) {
+                        identityField(title: "Model ID", text: Binding(
+                            get: { mac.hardwareModelID ?? MacHardwareIdentity.defaultModelID },
+                            set: { mac.hardwareModelID = String($0.prefix(13)); save() }), monospaced: true)
+                        identityField(title: "Board ID", text: Binding(
+                            get: { mac.hardwareBoardID ?? MacHardwareIdentity.defaultBoardID },
+                            set: { mac.hardwareBoardID = String($0.prefix(16)); save() }), monospaced: true)
+                    }
+
+                    identityField(title: "Processor / Chip", text: Binding(
+                        get: { mac.hardwareChipName ?? MacHardwareIdentity.defaultChipName },
+                        set: { mac.hardwareChipName = String($0.prefix(31)); save() }), monospaced: false)
+
+                    identityField(title: "Serial Number", text: Binding(
+                        get: { mac.hardwareSerial ?? mac.resolvedSerial },
+                        set: { mac.hardwareSerial = String($0.uppercased().prefix(20)); save() }), monospaced: true)
+
+                    identityField(title: "Board Serial (MLB)", text: Binding(
+                        get: { mac.hardwareMLB ?? mac.resolvedMLB },
+                        set: { mac.hardwareMLB = String($0.uppercased().prefix(24)); save() }), monospaced: true)
+
+                    identityField(title: "Ethernet MAC (en0)", text: Binding(
+                        get: { mac.hardwareMacAddress ?? mac.resolvedMacAddress },
+                        set: { mac.hardwareMacAddress = String($0.uppercased().prefix(17)); save() }), monospaced: true)
+
+                    HStack {
+                        Text("ECID (Boot Signature)").font(.system(size: 13)).foregroundStyle(Desk.dim)
+                        Spacer()
+                        Text(mac.formattedECID).font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(Desk.text).textSelection(.enabled)
+                    }
+                    .padding(.top, 2)
+
+                    divider.padding(.vertical, 2)
+
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        mac.regenerateHardwareIdentity(resetECID: false)
+                        save()
+                    } label: {
+                        Label("Regenerate Serial, MLB & MAC", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
+                    }
+
+                    Text("A Mac reports these instead of \"Apple Virtual Machine 1\", and Apple's servers read them as one machine. The ECID is left alone: it is the one the disk was installed under. Changes apply the next time this Mac starts.")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                }
+                .padding(17)
+                .deskCard()
+
+                DeskHeading("Apple Account")
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle(isOn: Binding(get: { AccountCompatibility.isAccepted }, set: { wantsAccount in
+                        if wantsAccount { askingAboutAccount = true } else { AccountCompatibility.isAccepted = false }
+                    })) {
+                        Text("Sign in to iCloud inside this Mac").font(.system(size: 16))
+                    }
+                    Text(AccountCompatibility.isAccepted
+                         ? "On. Apple's account services see this Mac as a real Mac. May breach Apple's terms and put the account at risk."
+                         : "Off. iCloud, the App Store and Family Sharing will not sign in from inside this Mac.")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    if AccountCompatibility.isAccepted {
+                        Text("Changes apply the next time this Mac starts.").font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
                 }
                 .padding(17)
@@ -161,6 +259,7 @@ struct MacSettingsView: View {
         .navigationBarBackButtonHidden(machines.growing != nil)
         .interactiveDismissDisabled(machines.growing != nil)
         .onDisappear(perform: save)
+        .sheet(isPresented: $askingAboutAccount) { accountSheet }
         .fileMover(isPresented: $movingExport, file: machines.lastExport) { result in
             switch result {
             case .success: machines.lastExport = nil
@@ -234,6 +333,19 @@ struct MacSettingsView: View {
             row("Delete this Mac", symbol: nil, tint: Desk.bad) { confirmDelete = true }
         }
         .deskCard()
+    }
+
+    private func identityField(title: String, text: Binding<String>, monospaced: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 12)).foregroundStyle(Desk.dim)
+            TextField(title, text: text)
+                .font(.system(size: 15, design: monospaced ? .monospaced : .default))
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background(Desk.raised.opacity(0.5), in: RoundedRectangle(cornerRadius: 9))
+        }
     }
 
     private var divider: some View { Rectangle().fill(Desk.hairline).frame(height: 0.5) }

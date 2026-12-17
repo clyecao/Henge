@@ -613,6 +613,12 @@ struct SessionView: View {
             henge_vm_set_display_mm(0, 0)
         }
         HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
+        henge_vm_set_account_compat(AccountCompatibility.engineFlag)
+        if mac.reportHostIdentity != true {
+            henge_vm_set_hardware_identity(mac.resolvedChipName, mac.resolvedProductName, mac.resolvedModelID,
+                                           mac.resolvedBoardID, mac.resolvedSerial, mac.resolvedMacAddress,
+                                           mac.resolvedMLB)
+        }
         if mac.reportHostIdentity == true {
             let modelID = Device.snappedModelIdentifier(forOS: mac.osName)
             henge_vm_set_identity(Device.chipName, Device.marketingName,
