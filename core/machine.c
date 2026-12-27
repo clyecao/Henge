@@ -17,11 +17,17 @@ extern void hv_helper_thunk(void);
 extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_xjump_thunk(void);
+extern void hv_slow_thunk(void);
+extern void hv_exit_thunk(void);
+extern void hv_chain_slot_thunk(void);
+extern void hv_xjump_slot_thunk(void);
+extern void hv_ijc_miss_thunk(void);
+extern void hv_ret_miss_thunk(void);
 
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_COMPACT"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -61,6 +67,26 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
     memset(m, 0, sizeof *m);
     if (hv_jit_region_attach(&m->jit, rx, rw, jit_bytes) != 0) return -1;
     return init_rest(m);
+}
+
+/* The exit table can reserve hundreds of MiB on a large iOS cache. Only reserve
+   it in compact mode, and keep the ordinary translator usable if it won't fit.
+   A knob change takes effect at a full flush, never halfway through a block. */
+void hv_configure_compact(HvMachine *m) {
+    int enable = hv_knob[HV_K_COMPACT] && hv_tlb_tmajor;
+    if (enable == (m->slot_info != NULL)) return;
+    if (enable) {
+        m->slot_info = calloc(m->max_slots, sizeof *m->slot_info);
+        if (!m->slot_info) {
+            fprintf(stderr, "hengevm: compact exit table unavailable, using inline slow paths\n");
+            hv_knob[HV_K_COMPACT] = 0;
+        }
+    } else {
+        free(m->slot_info);
+        m->slot_info = NULL;
+    }
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i]) m->cpus[i]->slot_info = (uint64_t)(uintptr_t)m->slot_info;
 }
 
 static int init_rest(HvMachine *m) {
@@ -112,11 +138,13 @@ static int init_rest(HvMachine *m) {
        costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
        fills every 40-60 s: worth a phone A/B (HV_RECHECK 0 vs 1 over a login), not a Mac one (~7K such accesses/s). */
     hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
-    /* As many blocks as the region holds (a block is at least ~160 bytes of
-       code), so the region filling, not this table, is what flushes; two
+    /* TLB misses and unchained exits share code via per-chunk branches by default. */
+    hv_knob[HV_K_COMPACT] = getenv("HV_COMPACT") ? atoi(getenv("HV_COMPACT")) : 1;
+    /* As many blocks as the region holds, so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
-    m->max_blocks = (uint32_t)(bytes / 160 < 4096 ? 4096 : bytes / 160);
+    size_t per_block = hv_knob[HV_K_COMPACT] && hv_tlb_tmajor ? 128 : 160;
+    m->max_blocks = (uint32_t)(bytes / per_block < 4096 ? 4096 : bytes / per_block);
     m->max_slots = m->max_blocks * 2;
     m->block_chunk = m->max_blocks >= (1u << 16) ? 4096u : 32u;
     m->nblock_chunks = m->max_blocks / m->block_chunk;
@@ -150,6 +178,7 @@ static int init_rest(HvMachine *m) {
     hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : 8);
     if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa ||
         !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->slot_tprev || !m->slot_tnext) return -1;
+    hv_configure_compact(m);
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
@@ -447,6 +476,7 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_tprev);
     free(m->slot_tnext);
     free(m->slot_free);
+    free(m->slot_info);
     if (m->locks_initialized) {
         pthread_mutex_destroy(&m->big_mu);
         pthread_cond_destroy(&m->big_cv);
@@ -717,6 +747,14 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+    cpu->slow_thunk = (uint64_t)hv_slow_thunk;
+    cpu->exit_thunk = (uint64_t)hv_exit_thunk;
+    cpu->chain_slot_thunk = (uint64_t)hv_chain_slot_thunk;
+    cpu->xjump_slot_thunk = (uint64_t)hv_xjump_slot_thunk;
+    cpu->ijc_miss_thunk = (uint64_t)hv_ijc_miss_thunk;
+    cpu->ret_miss_thunk = (uint64_t)hv_ret_miss_thunk;
+    cpu->slot_info = (uint64_t)(uintptr_t)m->slot_info;
+    cpu->slots = (uint64_t)(uintptr_t)m->slots;
     cpu->el = 1;
     cpu->spsel = 1;
     cpu->daif = HV_PSTATE_DAIF;

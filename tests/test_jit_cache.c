@@ -20,10 +20,10 @@ static void *run_cpu(void *opaque) {
 }
 
 static void pressure(unsigned ncpu, unsigned segments) {
-    enum { hops = 2048, rounds = 3 };
+    enum { hops = 6144, rounds = 3, code_bytes = 64 << 10 };
     const uint64_t pa = 0x10000;
-    uint32_t *code = aligned_alloc(16384, 32768);
-    /* Each simple hop uses about 40 host bytes: 64 KiB cannot hold all 2048. */
+    uint32_t *code = aligned_alloc(16384, code_bytes);
+    /* Even a compact hop needs 16 host bytes. Force reuse of both segments and exit slots. */
     if (!code || hv_machine_init(&machine, 64 << 10)) exit(1);
     hv_knob[HV_K_JITSEGS] = (int)segments;
     hv_jit_ring(&machine.jit, segments);
@@ -37,7 +37,7 @@ static void pressure(unsigned ncpu, unsigned segments) {
     code[end++] = 0xf1000421; /* subs x1, x1, #1 */
     int back = 2 - (int)end;
     code[end++] = 0x54000001 | (((uint32_t)back & 0x7ffff) << 5); /* b.ne first hop */
-    hv_machine_add_ram(&machine, pa, 32768, code, 1);
+    hv_machine_add_ram(&machine, pa, code_bytes, code, 1);
     machine.stop_pc = pa + end * 4;
     pthread_t threads[5];
     /* Publish every CPU before any of them can request a stop-the-world eviction. */
@@ -69,6 +69,33 @@ static void pressure(unsigned ncpu, unsigned segments) {
     free(code);
 }
 
+static void switch_compact(void) {
+    const uint64_t pa = 0x10000;
+    uint32_t *code = aligned_alloc(16384, 16384);
+    if (!code || hv_machine_init(&machine, 128 << 10)) exit(1);
+    code[0] = 0xf9400040; /* ldr x0, [x2] */
+    code[1] = 0x14000001; /* b next */
+    code[2] = 0x91000400; /* add x0, x0, #1 */
+    code[1024] = 41;
+    code[1025] = 0;
+    hv_machine_add_ram(&machine, pa, 16384, code, 1);
+    machine.stop_pc = pa + 12;
+    HvCpu *cpu = &cpus[0];
+    hv_cpu_reset(cpu, &machine);
+    check("select table-major TLB", hv_knob_set(&machine, "HV_TLBT", 1));
+    for (int i = 0; i < 4; i++) {
+        int enabled = i & 1;
+        check("select compact mode", hv_knob_set(&machine, "HV_COMPACT", enabled));
+        cpu->pc = pa;
+        cpu->x[2] = pa + 4096;
+        check("resume after switching translator", hv_run(cpu) == HV_EXIT_HALT && cpu->x[0] == 42);
+        check("compact table follows the knob", (machine.slot_info != NULL) == enabled);
+        check("live CPU uses the current exit table", cpu->slot_info == (uintptr_t)machine.slot_info);
+    }
+    hv_machine_free(&machine);
+    free(code);
+}
+
 static void oversized(void) {
     if (hv_machine_init(&machine, 128 << 10)) exit(1);
     hv_jit_ring(&machine.jit, 8);
@@ -83,6 +110,7 @@ static void oversized(void) {
 int main(void) {
     alarm(120); /* a stale chain or a missed stop-the-world acknowledgement must fail CI */
     setvbuf(stdout, NULL, _IONBF, 0);
+    switch_compact();
     oversized();
     for (unsigned segments = 1; segments <= 8; segments *= 8) {
         pressure(1, segments);

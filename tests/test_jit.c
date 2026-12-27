@@ -14,13 +14,22 @@ DECLARE_PROGRAM(long_block);
 DECLARE_PROGRAM(pstate_bits);
 DECLARE_PROGRAM(pac);
 DECLARE_PROGRAM(hop);
+DECLARE_PROGRAM(ret_elsewhere);
+DECLARE_PROGRAM(far_pages);
 extern const char jit_programs_begin[], jit_programs_finish[];
 
 static const TestProgram programs[] = {
     TEST_PROGRAM(arith),   TEST_PROGRAM(loop),   TEST_PROGRAM(condbr),
     TEST_PROGRAM(csel_ops), TEST_PROGRAM(bl_sub), TEST_PROGRAM(simd_fp),
     TEST_PROGRAM(stolen),  TEST_PROGRAM(pcrel),  TEST_PROGRAM(long_block), TEST_PROGRAM(pstate_bits), TEST_PROGRAM(hop),
+    TEST_PROGRAM(ret_elsewhere), TEST_PROGRAM(far_pages),
 };
+
+/* EL0, so the indirect-branch cache takes these low (user) addresses. */
+static void at_el0(HvCpu *cpu) {
+    cpu->el = 0;
+    cpu->spsel = 0;
+}
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -52,6 +61,41 @@ int main(void) {
             int bad = run_jit(&m, p, &init, &jit, NULL);
             if (!bad) bad = compare_cpus(p->name, &native, &jit);
             printf("%-12s seed %d: %s\n", p->name, variant, bad ? "FAIL" : "ok");
+            failed += bad != 0;
+        }
+    }
+    /* Again at EL0, twice each: the second run finds the blocks chained, but a new CPU's empty TLB. */
+    for (size_t i = 0; i < count; i++) {
+        if (programs[i].native == (const void *)pstate_bits_native) continue; /* EL1 only */
+        for (int run = 0; run < 2; run++) {
+            static HvCpu init, native, jit;
+            memset(&init, 0, sizeof init);
+            seed_cpu(&init, i * 2 + 1, sp);
+            run_native(&programs[i], &init, &native, NULL);
+            int bad = run_jit(&m, &programs[i], &init, &jit, at_el0);
+            if (!bad) bad = compare_cpus(programs[i].name, &native, &jit);
+            printf("%-12s EL0 run %d: %s\n", programs[i].name, run, bad ? "FAIL" : "ok");
+            failed += bad != 0;
+        }
+    }
+    /* And from an address that is not the host's, where a branch to another page is chained with a check of that
+       page's mapping. On the second run the check fails (a new CPU's TLB is empty) and the exit looks the page up. */
+    {
+        static HvCpu init, native, jit;
+        static const TestProgram far = TEST_PROGRAM(far_pages);
+        const uint64_t at = 0x40000000, moved = at - (uint64_t)(uintptr_t)jit_programs_begin;
+        hv_machine_add_ram(&m, at, jit_programs_finish - jit_programs_begin, (void *)jit_programs_begin, 1);
+        TestProgram there = far;
+        there.start = (const void *)(uintptr_t)((uint64_t)(uintptr_t)far.start + moved);
+        there.end = (const void *)(uintptr_t)((uint64_t)(uintptr_t)far.end + moved);
+        memset(&init, 0, sizeof init);
+        seed_cpu(&init, 7, sp);
+        run_native(&far, &init, &native, NULL);
+        native.x[30] += moved; /* it still says where the last call came from */
+        for (int run = 0; run < 2; run++) {
+            int bad = run_jit(&m, &there, &init, &jit, at_el0);
+            if (!bad) bad = compare_cpus("far_pages", &native, &jit);
+            printf("%-12s moved run %d: %s\n", "far_pages", run, bad ? "FAIL" : "ok");
             failed += bad != 0;
         }
     }

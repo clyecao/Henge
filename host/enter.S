@@ -33,6 +33,11 @@
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
 #define IJC_BITS 18
+#define CPU_INFO 0x540
+#define CPU_JOIN 0x550
+#define CPU_SLOT_INFO 0x558
+#define CPU_SLOTS 0x560
+#define CPU_TLB 0x580
 
     .text
     .p2align 2
@@ -43,6 +48,12 @@
     .globl _hv_chain_thunk
     .globl _hv_ijc_thunk
     .globl _hv_xjump_thunk
+    .globl _hv_slow_thunk
+    .globl _hv_exit_thunk
+    .globl _hv_chain_slot_thunk
+    .globl _hv_xjump_slot_thunk
+    .globl _hv_ijc_miss_thunk
+    .globl _hv_ret_miss_thunk
     .globl _hv_fp_enter
     .globl _hv_fp_leave
 
@@ -442,6 +453,181 @@ _hv_xjump_thunk:
     str xzr, [x28, #CPU_MISS_SITE]
     ldr x1, [x28, #CPU_EXIT]
     br x1
+
+// ---- what blocks reach through an island (see put_island in core/translate.c) ----
+
+// Around a call to C from translated code that keeps every guest register live: only what C may
+// clobber (it uses no SIMD: see read_desc in core/mmu.c). x6, x7 and x15 are free.
+.macro BEFORE_C
+    stp x0, x1, [x28, #0]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    str x30, [x28, #240]
+    mrs x0, nzcv
+    str x0, [x28, #CPU_NZCV]
+    mov x0, sp
+    str x0, [x28, #CPU_SP]
+    ldr x0, [x28, #CPU_HOST_SP]
+    mov sp, x0
+    mov x0, x28
+.endm
+.macro AFTER_C                    // C's answer is in x0; it is in x6 after this
+    mov x6, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #240]
+.endm
+
+// hv_slow_thunk: a load or store whose TLB check failed. x6 = the address, x15 = what the site says
+// (slow_stub): .word insn, .word op, .quad pc >> 2 | distance << 46. op: bits 7..0 the helper's, 8 a
+// store, 10..9 the TLB table, 16..11 bytes - 1, 17 a refill may do, 19 check exactly first, 24..20 and
+// 31..25 how far before the site's end the access and the whole translation begin.
+_hv_slow_thunk:
+    ldr w7, [x15, #4]
+    stp x0, x1, [x28]
+    tbz w7, #19, 3f
+    // The fast check refuses a page's last 15 bytes. Exactly: is the last byte in the page too?
+    ubfx x0, x6, #14, #14
+    add x0, x28, x0, lsl #5
+    ubfx w1, w7, #9, #2
+    add x0, x0, x1, lsl #19       // the table; x0 is as the site had x7
+    ldr x1, [x0, #CPU_TLB]
+    tbz w7, #8, 1f
+    ldr x1, [x0, #CPU_TLB + 8]
+1:  sub x1, x6, x1
+    ubfx x7, x7, #11, #6
+    add x1, x1, x7
+    sub x1, x1, #15
+    lsr x1, x1, #14
+    cbnz x1, 2f
+    mov x7, x0                    // it is: go on after the check
+    ldr w0, [x15, #12]
+    lsr w0, w0, #14
+    sub x0, x15, x0, lsl #2
+    ldr w1, [x15, #4]
+    ubfx x1, x1, #20, #5
+    sub x15, x0, x1, lsl #2
+    ldp x0, x1, [x28]
+    br x15
+2:  ldr w7, [x15, #4]
+3:  // Not there. What the helper needs, where it can keep it while the block's own place may go.
+    ldr w0, [x15]
+    str w0, [x28, #CPU_INFO + 8]
+    str w7, [x28, #CPU_INFO + 12]
+    ldur x0, [x15, #8]
+    sbfiz x1, x0, #2, #46
+    str x1, [x28, #CPU_INFO]
+    lsr x0, x0, #46
+    sub x0, x15, x0, lsl #2
+    str x0, [x28, #CPU_JOIN]
+    ldp x0, x1, [x28]
+    tbz w7, #17, 4f
+    BEFORE_C
+    mov x1, x6
+    ubfx w2, w7, #8, #11
+    bl _hv_tlb_refill
+    AFTER_C
+    cbnz x6, 5f
+    ldr w7, [x28, #CPU_INFO + 12] // filled: the access again, from the start of its translation
+    ldr x15, [x28, #CPU_JOIN]
+    lsr w7, w7, #25
+    sub x15, x15, x7, lsl #2
+    br x15
+4:  str x30, [x28, #240]
+    stp x0, x1, [x28]
+5:  add x0, x28, #CPU_INFO        // x0, x1 and x30 are in the HvCpu
+    bl _hv_helper_entry
+    ldr x0, [x28]
+    ldr x15, [x28, #CPU_JOIN]
+    br x15
+
+// hv_exit_thunk: leave for the dispatcher with pc = x15.
+_hv_exit_thunk:
+    stp x0, x1, [x28]
+    str x15, [x28, #CPU_PC]
+    ldr x1, [x28, #CPU_EXIT]
+    br x1
+
+// hv_chain_slot_thunk: exit x7 is not chained, or to a block out of a B's reach (as hv_chain_thunk).
+_hv_chain_slot_thunk:
+    ldr w15, [x28, #CPU_EXIT_REQ]
+    ldr x6, [x28, #CPU_SLOTS]
+    add x6, x6, x7, lsl #3
+    cbnz w15, 1f
+    ldr x15, [x6]
+    cbz x15, 2f
+    br x15
+2:  str x6, [x28, #CPU_LAST_STUB]
+1:  ldr x15, [x28, #CPU_SLOT_INFO]
+    add x15, x15, x7, lsl #4
+    ldr x15, [x15, #8]
+    b _hv_exit_thunk
+
+// hv_xjump_slot_thunk: exit x7 goes to a page that is not mapped as it was.
+_hv_xjump_slot_thunk:
+    ldr x15, [x28, #CPU_SLOT_INFO]
+    add x7, x15, x7, lsl #4
+    b _hv_xjump_thunk
+
+// hv_ret_miss_thunk: to the guest VA in x15 through the branch cache of a block with flags x7.
+_hv_ret_miss_thunk:
+    ldr w6, [x28, #CPU_EXIT_REQ]
+    cbnz w6, _hv_exit_thunk
+    and x6, x7, #1
+    add x6, x28, x6, lsl #3
+    ldr x6, [x6, #CPU_IJC_SALT]
+    eor x15, x15, x6              // the tag
+    str x7, [x28, #0x128]         // spill[2]: free at a block's end
+    add x7, x28, x7, lsl #3
+    ldr x7, [x7, #CPU_IJC_TAB]
+    eor x6, x15, x15, lsr #16
+    eor x6, x6, x15, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    add x6, x7, x6, lsl #5        // the set: two entries
+    ldr x7, [x6]
+    eor x7, x7, x15
+    cbnz x7, 1f
+    ldr x6, [x6, #8]
+    br x6
+1:  ldr x7, [x6, #16]
+    eor x7, x7, x15
+    cbnz x7, 2f
+    ldr x6, [x6, #24]
+    br x6
+2:  ldr x7, [x28, #0x128]
+// hv_ijc_miss_thunk: tag x15 is not in the branch cache of a block with flags x7.
+_hv_ijc_miss_thunk:
+    and x6, x7, #1
+    add x6, x28, x6, lsl #3
+    ldr x6, [x6, #CPU_IJC_SALT]
+    eor x15, x15, x6              // the VA
+    str x15, [x28, #0x130]
+    BEFORE_C
+    mov x1, x15
+    mov w2, w7
+    bl _hv_ijc_resolve
+    AFTER_C
+    cbz x6, 1f
+    // hv_ijc_resolve has already synchronized with the block's publisher if needed.
+    br x6
+1:  ldr x15, [x28, #0x130]
+    str xzr, [x28, #CPU_MISS_SITE]
+    b _hv_exit_thunk
 
 // hv_fp_enter(cpu): the guest's FPCR and FPSR into the host registers.
 _hv_fp_enter:

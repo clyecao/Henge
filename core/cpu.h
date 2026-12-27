@@ -11,6 +11,13 @@ enum HvHaltReason {
     HV_HALT_SAVE /* stopped to be saved (instant resume): it can run on, or be saved and resumed later */
 };
 
+/* An exit's target, as hv_xjump_thunk reads it. */
+typedef struct HvExitInfo {
+    uint32_t flags, zero;
+    uint64_t target;
+} HvExitInfo;
+_Static_assert(sizeof(HvExitInfo) == 16 && offsetof(HvExitInfo, target) == 8, "host/enter.S exit slot layout");
+
 /* One software TLB entry. host = guest VA + addend. The exec tag is the guest
    VA of the 16 KB page. The read and write tags are that minus HV_TLB_ADJ, so
    translated code checks "same page, and the access ends in it" for any access
@@ -98,6 +105,17 @@ typedef struct HvCpu {
        Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
     uint64_t ret_salt[2] __attribute__((aligned(128)));
     uint64_t helper_came_from; /* 0x510: where hv_helper_entry was called from, to tell if it goes back there */
+    /* Reached from the short branches at the head of each piece of the JIT region (HV_ISLAND_*). */
+    uint64_t slow_thunk;     /* 0x518: hv_slow_thunk */
+    uint64_t exit_thunk;     /* 0x520: hv_exit_thunk */
+    uint64_t chain_slot_thunk; /* 0x528: hv_chain_slot_thunk */
+    uint64_t xjump_slot_thunk; /* 0x530: hv_xjump_slot_thunk */
+    uint64_t ijc_miss_thunk; /* 0x538: hv_ijc_miss_thunk */
+    uint64_t helper_info[2]; /* 0x540: the HvHelperInfo of the access hv_slow_thunk is doing */
+    uint64_t helper_join;    /* 0x550: and where the block goes on after it */
+    uint64_t slot_info;      /* 0x558: HvMachine.slot_info */
+    uint64_t slots;          /* 0x560: HvMachine.slots */
+    uint64_t ret_miss_thunk; /* 0x568: hv_ret_miss_thunk */
     /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
@@ -225,6 +243,12 @@ typedef struct HvCpu {
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
+#define HV_CPU_SLOW_THUNK  0x518
+#define HV_CPU_EXIT_THUNK  0x520
+#define HV_CPU_CHAIN_SLOT  0x528
+#define HV_CPU_XJUMP_SLOT  0x530
+#define HV_CPU_IJC_MISS    0x538
+#define HV_CPU_RET_MISS    0x568
 #define HV_CPU_TCR_EL1     0x4e8
 #define HV_CPU_PAR_EL1     0x4f0
 #define HV_CPU_CNTVOFF     0x4f8
@@ -248,6 +272,14 @@ _Static_assert(offsetof(HvCpu, fpsr) == HV_CPU_FPSR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, slow_thunk) == HV_CPU_SLOW_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, exit_thunk) == HV_CPU_EXIT_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, chain_slot_thunk) == HV_CPU_CHAIN_SLOT, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, xjump_slot_thunk) == HV_CPU_XJUMP_SLOT, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ijc_miss_thunk) == HV_CPU_IJC_MISS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ret_miss_thunk) == HV_CPU_RET_MISS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, helper_info) == 0x540 && offsetof(HvCpu, helper_join) == 0x550 && offsetof(HvCpu, slot_info) == 0x558 &&
+               offsetof(HvCpu, slots) == 0x560, "HvCpu layout"); /* host/enter.S */
 _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tcr_el1) == HV_CPU_TCR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, cntvoff) == HV_CPU_CNTVOFF, "HvCpu layout");

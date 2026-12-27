@@ -257,6 +257,40 @@ PROGRAM long_block
     .endr
 END long_block
 
+// Returns to where no call left a record: the return table misses, and the branch cache answers
+// (or does not know the place yet).
+PROGRAM ret_elsewhere
+    mov x0, #0
+    mov x1, #6
+1:  adr x30, 2f
+    tbz x1, #0, 3f
+    adr x30, 4f
+3:  ret
+2:  add x0, x0, #1
+    b 5f
+4:  add x0, x0, #100
+5:  subs x1, x1, #1
+    b.ne 1b
+END ret_elsewhere
+
+// Branches and calls to other pages, each many times: chained with a check of the target page's mapping.
+PROGRAM far_pages
+    mov x0, #0
+    mov x1, #5
+1:  b 2f
+    .p2align 14
+2:  add x0, x0, x1
+    bl 4f
+    subs x1, x1, #1
+    b.ne 1b
+    b 3f
+    .p2align 14
+4:  eor x0, x0, x0, lsl #3
+    ret
+    .p2align 14
+3:  mov x2, x0
+END far_pages
+
 // JIT only (the host would really sign): with unsigned pointers every PAC
 // instruction must leave the registers as they were; PACGA gives 0.
 PROGRAM pac

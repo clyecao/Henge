@@ -208,6 +208,8 @@ test: all test-engine
 # Engine and built-in service checks without the desktop restore tool or its external libraries.
 test-engine: $(TESTS) $(B)/test_bench $(B)/test_perf test-share test-microphone-preference
 	@ulimit -s 65520; for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
+	@ulimit -s 65520; for t in test_jit test_jit_cache test_mem test_mmu test_exc; do echo "== HV_COMPACT=0 $$t"; HV_COMPACT=0 $(B)/$$t || exit 1; done
+	@ulimit -s 65520; echo "== HV_GROUPS=1 test_mem"; HV_GROUPS=1 $(B)/test_mem
 	@ulimit -s 65520; echo "== $(B)/test_bench"; $(B)/test_bench; echo "== $(B)/test_perf"; $(B)/test_perf
 
 test-code-cache: $(B)/test_jit_region $(B)/test_jit $(B)/test_jit_cache
