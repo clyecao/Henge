@@ -539,8 +539,7 @@ enum RemotePairingPortDiscovery {
     private static var cachedPort: UInt16?
     private static var lastFailure: Date?
 
-    /// Calls back on the main thread. nil means the helper should use StikJIT's
-    /// default.
+    /// Calls back on the main thread. nil asks the helper to discover the port.
     static func resolve(timeout: TimeInterval = 3, completion: @escaping (UInt16?) -> Void) {
         lock.lock()
         if let cachedPort {
@@ -566,7 +565,7 @@ enum RemotePairingPortDiscovery {
             }
             lock.unlock()
             HengeLog.log("jit", "RemotePairing port "
-                        + (port.map { String($0) } ?? "not found; using StikJIT's default"))
+                        + (port.map { String($0) } ?? "not found; asking the JIT helper"))
             DispatchQueue.main.async { completion(port) }
         }
     }
@@ -601,9 +600,11 @@ enum RemotePairingPortDiscovery {
         browser.browseResultsChangedHandler = { results, _ in
             guard !hasFinished() else { return }
 
+            // Only this device's own service (on loopback): other Apple devices on the network advertise
+            // theirs too, and their port is closed here. Without one the helper finds and checks the port.
             let preferred = results.first { result in
                 result.interfaces.contains { $0.name == "lo0" }
-            } ?? results.first
+            }
             guard let result = preferred, case .service = result.endpoint else { return }
 
             resultLock.lock()

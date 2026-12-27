@@ -11,9 +11,8 @@ import dnssd
 /// needs no connection.
 enum RSDPortResolver {
     struct Result {
-        var port: UInt16?
-        /// What happened, for the log: the port found, or why there is none.
         var detail: String
+        var candidates: [UInt16] = []
     }
 
     private static let serviceType = "_remotepairing._tcp"
@@ -29,24 +28,27 @@ enum RSDPortResolver {
         let browseError = DNSServiceBrowse(&browseRef, 0, 0, serviceType, "local.", browseCallback,
                                            context.toOpaque())
         guard browseError == kDNSServiceErr_NoError, let browseRef else {
-            return Result(port: nil, detail: "browse could not start (\(describe(browseError)))")
+            return Result(detail: "browse could not start (\(describe(browseError)))")
         }
         state.queue = queue
         DNSServiceSetDispatchQueue(browseRef, queue)
 
-        let found = state.done.wait(timeout: .now() + timeout) == .success
+        let deadline = DispatchTime.now() + timeout
+        let found = state.done.wait(timeout: deadline) == .success
+        // Give the other devices' answers (and ours, if theirs came first) a moment to arrive.
+        if found { _ = state.done.wait(timeout: min(deadline, .now() + 1.2)) }
         // Tear down on the queue the callbacks run on, so none runs after its ref is gone.
         return queue.sync {
             DNSServiceRefDeallocate(browseRef)
             state.resolveRefs.forEach(DNSServiceRefDeallocate)
             state.resolveRefs.removeAll()
             state.finished = true
-            if found, let port = state.port {
-                return Result(port: port, detail: "resolved \(serviceType) to port \(port) on \(state.host ?? "?")")
+            if !state.candidates.isEmpty {
+                return Result(detail: "resolved \(serviceType): \(state.candidates)", candidates: state.candidates)
             }
             var detail = "no port within \(Int(timeout))s: \(state.seen) service(s) seen"
             if let error = state.lastError { detail += ", last error \(describe(error))" }
-            return Result(port: nil, detail: detail)
+            return Result(detail: detail)
         }
     }
 
@@ -56,23 +58,21 @@ enum RSDPortResolver {
         var queue: DispatchQueue?
         var resolveRefs: [DNSServiceRef] = []
         var seen = 0
-        var port: UInt16?
-        var host: String?
         var lastError: DNSServiceErrorType?
         var finished = false
+        var candidates: [UInt16] = []
 
-        func finish(port: UInt16, host: String) {
-            guard self.port == nil, !finished else { return }
-            self.port = port
-            self.host = host
-            done.signal()
+        func finish(port: UInt16) {
+            guard !finished, !candidates.contains(port) else { return }
+            candidates.append(port)
+            if candidates.count == 1 { done.signal() }
         }
     }
 
     private static let browseCallback: DNSServiceBrowseReply = { _, flags, interface, error, name, type, domain, context in
         guard let context else { return }
         let state = Unmanaged<State>.fromOpaque(context).takeUnretainedValue()
-        guard !state.finished, state.port == nil else { return }
+        guard !state.finished else { return }
         guard error == kDNSServiceErr_NoError else {
             state.lastError = error
             return
@@ -89,7 +89,7 @@ enum RSDPortResolver {
         DNSServiceSetDispatchQueue(resolveRef, queue)
     }
 
-    private static let resolveCallback: DNSServiceResolveReply = { _, _, _, error, _, host, port, _, _, context in
+    private static let resolveCallback: DNSServiceResolveReply = { _, _, _, error, _, _, port, _, _, context in
         guard let context else { return }
         let state = Unmanaged<State>.fromOpaque(context).takeUnretainedValue()
         guard error == kDNSServiceErr_NoError else {
@@ -99,7 +99,7 @@ enum RSDPortResolver {
         // The port arrives in network byte order.
         let value = UInt16(bigEndian: port)
         guard value != 0 else { return }
-        state.finish(port: value, host: host.map { String(cString: $0) } ?? "?")
+        state.finish(port: value)
     }
 
     private static func describe(_ error: DNSServiceErrorType) -> String {
