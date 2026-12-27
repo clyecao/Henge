@@ -57,7 +57,7 @@ static void pressure(unsigned ncpu, unsigned segments) {
         check("pressure causes segment eviction", machine.stats.evictions > 0);
         check("ring does not fall back to full flush", machine.stats.block_flushes == 0);
         /* A forward-only stream can evict every source before its target, so
-           it need not leave incoming chains. test_jit's cyclic workload checks
+           it need not leave incoming chains. test_jit's cross_segment_exit checks
            that live incoming chains are actually detached. */
     } else {
         check("legacy mode still fully flushes", machine.stats.block_flushes > 0 && !machine.stats.evictions);

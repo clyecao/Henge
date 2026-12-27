@@ -31,6 +31,34 @@ static void at_el0(HvCpu *cpu) {
     cpu->spsel = 0;
 }
 
+/* Start with an empty two-segment ring. Pad each translation past half a
+   segment so the backward branch must live outside its target's segment,
+   regardless of host instruction sizes or the guest program's alignment. */
+static int cross_segment_exit(HvMachine *m) {
+    static _Alignas(16384) uint32_t code[4096] = {
+        0x91000400, /* add x0, x0, #1 */
+        0xd503201f, /* stop PC */
+        0x17fffffe, /* b back to add */
+    };
+    static HvCpu cpu;
+    const uint64_t pa = 0x10000;
+    if (hv_machine_add_ram(m, pa, sizeof code, code, 1)) return 1;
+    hv_cpu_reset(&cpu, m);
+    m->stop_pc = pa + 4;
+    int pad = hv_knob[HV_K_TEST1];
+    hv_knob[HV_K_TEST1] = (int)(m->jit.seg_words / 2);
+    cpu.pc = pa;
+    int ok = hv_run(&cpu) == HV_EXIT_HALT && cpu.x[0] == 1;
+    cpu.pc = pa + 8;
+    ok = ok && hv_run(&cpu) == HV_EXIT_HALT && cpu.x[0] == 2;
+    hv_knob[HV_K_TEST1] = pad;
+    if (!ok || !m->tseg_head[0] || m->stats.evictions) return 1;
+    hv_evict_blocks(m);
+    if (m->stats.evict_unchained != 1 || m->tseg_head[0]) return 1;
+    cpu.pc = pa + 8;
+    return hv_run(&cpu) != HV_EXIT_HALT || cpu.x[0] != 3;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -163,6 +191,11 @@ int main(void) {
                            (void *)jit_programs_begin, 1);
         hv_machine_add_ram(&ring, (uint64_t)(uintptr_t)stack, 65536, stack, 0);
         int bad_rounds = 0;
+        if (cross_segment_exit(&ring)) {
+            printf("ring: branch must detach and run again after target eviction: FAIL\n");
+            return 1;
+        }
+        uint64_t initial_evictions = ring.stats.evictions;
         for (int round = 0; round < 64; round++) {
             for (size_t i = 0; i < count; i++) {
                 static HvCpu init, native, jit;
@@ -180,8 +213,8 @@ int main(void) {
         printf("with a 64 KB ring of %u segments: %llu evictions (%llu blocks dropped, %llu exits unchained), %llu full flushes\n",
                ring.jit.nseg, (unsigned long long)ring.stats.evictions, (unsigned long long)ring.stats.evict_blocks,
                (unsigned long long)ring.stats.evict_unchained, (unsigned long long)ring.stats.block_flushes);
-        if (!ring.stats.evictions || !ring.stats.evict_unchained || ring.stats.block_flushes) {
-            printf("ring: expected evictions that undo chained exits, and no full flush: FAIL\n");
+        if (ring.stats.evictions == initial_evictions || ring.stats.block_flushes) {
+            printf("ring: expected further evictions and no full flush: FAIL\n");
             bad_rounds++;
         }
         failed += bad_rounds;
