@@ -2197,8 +2197,13 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
     if (chunk.m != m || chunk.gen != gen || !chunk.hot || (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold ||
         (m->jit.seg_words && m->jit.seg_epoch[chunk.seg] != chunk.epoch)) {
         size_t want = JIT_CHUNK_WORDS;
-        if (want > m->jit.capacity) want = m->jit.capacity;
-        if (m->jit.seg_words && want > m->jit.seg_words) want = m->jit.seg_words;
+        size_t cap = m->jit.capacity;
+        if (m->jit.limit && m->jit.limit < cap) cap = m->jit.limit;
+        /* A tiny flat cache must fit a chunk for each CPU. Otherwise two
+           concurrent translators can force a full flush on every block. */
+        if (m->jit.seg_words) cap = m->jit.seg_words;
+        else if (m->ncpus > 1) cap = (cap / (size_t)m->ncpus) & ~(size_t)1;
+        if (want > cap) want = cap;
         size_t prefix = m->slot_info ? 2 * ISLANDS : 0;
         if (want < (size_t)hot + cold + prefix) want = (size_t)hot + cold + prefix;
         uint32_t *p = hv_jit_reserve(&m->jit, want);

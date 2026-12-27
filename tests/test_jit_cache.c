@@ -61,6 +61,7 @@ static void pressure(unsigned ncpu, unsigned segments) {
            that live incoming chains are actually detached. */
     } else {
         check("legacy mode still fully flushes", machine.stats.block_flushes > 0 && !machine.stats.evictions);
+        check("CPUs can share the flat cache without flushing on each hop", machine.stats.block_flushes < hops);
     }
     printf("JIT pressure: %u CPUs, %u segments, %llu evictions, %llu full flushes, %llu detached exits\n",
            ncpu, segments, (unsigned long long)machine.stats.evictions,
