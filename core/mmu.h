@@ -66,6 +66,7 @@ void hv_tlb_flush_va_page(HvCpu *cpu, uint64_t va, int asid);
 int hv_tlb_check_all(HvCpu *cpu); /* one page: stashes lose only its entries */
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
+#define HV_REFILL_ALIGNED (1u << 10) /* the access requires natural alignment */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
 struct HvBlock;
 void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);

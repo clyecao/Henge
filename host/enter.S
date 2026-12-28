@@ -495,7 +495,7 @@ _hv_xjump_thunk:
 
 // hv_slow_thunk: a load or store whose TLB check failed. x6 = the address, x15 = what the site says
 // (slow_stub): .word insn, .word op, .quad pc >> 2 | distance << 46. op: bits 7..0 the helper's, 8 a
-// store, 10..9 the TLB table, 16..11 bytes - 1, 17 a refill may do, 19 check exactly first, 24..20 and
+// store, 10..9 the TLB table, 16..11 bytes - 1, 17 a refill may do, 18 requires alignment, 19 check exactly first, 24..20 and
 // 31..25 how far before the site's end the access and the whole translation begin.
 _hv_slow_thunk:
     ldr w7, [x15, #4]

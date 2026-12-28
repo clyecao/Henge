@@ -15,6 +15,7 @@
    screen vm.c finds in boot_args (host/boot_args.h). */
 
 DECLARE_PROGRAM(p_unmapped);
+DECLARE_PROGRAM(p_alignment);
 DECLARE_PROGRAM(p_ret);
 DECLARE_PROGRAM(p_br);
 DECLARE_PROGRAM(p_calls);
@@ -111,6 +112,24 @@ static int empty_entries(void) {
     }
     check("empty return tables", "tables a return to the salt matches", bad, 0);
     return failures == before;
+}
+
+static void ordered_alignment(void) {
+    static const TestProgram prog = TEST_PROGRAM(p_alignment);
+    static const int offsets[] = {0, 1, 13}; /* aligned, within 16 bytes, across a 16-byte boundary */
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; i++) {
+        uint8_t *addr = stack + 256 + offsets[i];
+        memset(addr, 0x5a, 8);
+        if (run(&prog, ADDR(addr), 0, NULL)) continue;
+        int misaligned = offsets[i] != 0;
+        check(prog.name, "exceptions", c.x[24], misaligned ? 4 : 0);
+        check(prog.name, "data aborts with matching FAR", c.x[11], c.x[24]);
+        if (misaligned) check(prog.name, "fault status", c.x[20] & 63, HV_FSC_ALIGNMENT);
+        check(prog.name, "plain load after ordered stores", c.x[2], misaligned ? 0x5a5a5a5a5a5a5a5aull : 0);
+        uint64_t value;
+        memcpy(&value, addr, sizeof value);
+        check(prog.name, "plain store", value, 0);
+    }
 }
 
 static void at_ret_salt(HvCpu *cpu) { cpu->x[9] = cpu->ret_salt[1]; }
@@ -269,6 +288,7 @@ int main(void) {
     hv_machine_add_ram(&m, ADDR(stack), 65536, stack, 0);
     phys_lengths();
     if (empty_entries()) odd_addresses(); /* a match goes to a wild host address */
+    ordered_alignment();
     dropped_code();
     instruction_words();
     fpcr_traps();

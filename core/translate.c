@@ -1199,14 +1199,14 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* Writeback forms change their base, and the retry recomputes it: those
        (and RMW, exclusive and vector forms) go straight to the helper. */
     int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
-    /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
-    uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
+    /* Both thunks pass bits 18..8 to hv_tlb_refill. Bit 19 starts the retry or recheck data. */
+    uint32_t flags = (can_refill ? 1u << 9 : 0) | (op.store ? 1u : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3;
+    if (can_refill && op.align) flags |= HV_REFILL_ALIGNED;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      /* Only narrower accesses need an exact recheck: the fast tag already checks all 16 bytes. */
                      .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
-                     .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags,
-                     .flags = (can_refill ? 1u << 9 : 0) | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3});
+                     .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = can_refill ? flags : 0, .flags = flags});
     slow = e->nool - 1;
     put(e, LDR_X(U, T, tlb + 24));
     }
@@ -1904,7 +1904,7 @@ static int slow_stub(Emit *e, const Ool *o) {
     uint8_t r[4];
     uint32_t after = o->join - (o->at + 1), retry = o->join - o->retry;
     if (o->t != 7 || o->u != 15 || o->addr == 7 || o->addr == 15 || need_spill(o->restore, o->nrestore, r) ||
-        after >= 32 || retry >= 128 || o->flags >= 1u << 10 || e->nback >= MAX_OOL) return 0;
+        after >= 32 || retry >= 128 || o->flags >= 1u << 11 || e->nback >= MAX_OOL) return 0;
     link_site(e, o->at);
     if (o->addr != 6) put(e, MOV_X(6, o->addr));
     put(e, 0x10000000u | 2u << 5 | 15); /* adr x15, .+8 */

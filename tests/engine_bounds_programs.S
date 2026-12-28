@@ -57,6 +57,18 @@ PROGRAM p_unmapped
     dc zva, x9
 END p_unmapped
 
+// An ordered access cannot retry a misaligned address after a successful TLB fill.
+// A plain load/store pair at that same address must still work.
+PROGRAM p_alignment
+    SETUP
+    ldar x0, [x9]
+    stlr xzr, [x9]
+    ldapur x1, [x9]
+    stlur xzr, [x9]
+    ldr x2, [x9]
+    str xzr, [x9]
+END p_alignment
+
 PROGRAM p_ret
     SETUP
     adr x27, 1f

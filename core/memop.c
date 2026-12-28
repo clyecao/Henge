@@ -156,6 +156,7 @@ int hv_mem_decode(uint32_t insn, HvMemOp *op) {
         uint32_t opc = (insn >> 22) & 3;
         op->kind = HV_MEM_ORDERED;
         op->mode = HV_ADDR_OFFSET;
+        op->align = 1; /* Same alignment requirement as LDAR/STLR on this CPU. */
         op->imm = sext((insn >> 12) & 0x1ff, 9);
         op->size = size;
         op->rm = 31;
