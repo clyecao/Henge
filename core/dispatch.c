@@ -39,7 +39,8 @@ void hv_flush_blocks(HvMachine *m) {
         if (m->cpus[i]) {
             hv_ijc_reset(m->cpus[i], 0);
             hv_ijc_reset(m->cpus[i], 1);
-            hv_ret_clear(m->cpus[i]); /* they point at code that is going */
+            hv_ijc_empty(&m->percpu[i], 0xffff); /* a new salt leaves the old entries in place, and their code is going */
+            hv_ret_clear(m->cpus[i]);
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     memset(m->hash, 0, sizeof m->hash);
@@ -89,6 +90,7 @@ void hv_evict_blocks(HvMachine *m) {
         if (m->cpus[i]) {
             hv_ijc_reset(m->cpus[i], 0);
             hv_ijc_reset(m->cpus[i], 1);
+            hv_ijc_empty(&m->percpu[i], 0xffff); /* Reclaimed code may be reused immediately. */
             hv_ret_clear(m->cpus[i]);
             /* Preserve surviving blocks in the per-CPU front cache (keeps ~7/8 warm across evictions). */
             __typeof__(m->percpu[i].jc[0]) *jc = m->percpu[i].jc;
@@ -443,7 +445,7 @@ static uint32_t wfe(HvCpu *cpu) {
     const HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, cpu->el));
     uint64_t page = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     if (spin || va == ~0ull || (size != 1 && size != 2 && size != 4 && size != 8) || (va & (size - 1)) ||
-        e->read_tag == HV_TLB_INVALID || e->read_tag + HV_TLB_ADJ != page) {
+        hv_tlb_is_none(e->read_tag) || e->read_tag + HV_TLB_ADJ != page) {
         __atomic_store_n(&cpu->exit_req, 1, __ATOMIC_RELAXED); /* let another CPU run: the dispatcher's way */
         return 0;
     }
@@ -1081,6 +1083,7 @@ static void stop_the_world(HvCpu *cpu) {
 int hv_run(HvCpu *cpu) {
     if (cpu->pc_state) cpu->pc_state->thread = mach_thread_self();
     hv_big_lock(cpu->m);
+    cpu->fpcr &= HV_FPCR_BITS; /* it may come from a snapshot */
     hv_fp_enter(cpu);
     int r = run(cpu, 0);
     hv_fp_leave(cpu);
@@ -1090,6 +1093,7 @@ int hv_run(HvCpu *cpu) {
 
 int hv_run_one(HvCpu *cpu) {
     hv_big_lock(cpu->m);
+    cpu->fpcr &= HV_FPCR_BITS; /* it may come from a snapshot */
     hv_fp_enter(cpu);
     int r = run(cpu, 1);
     hv_fp_leave(cpu);
@@ -1266,7 +1270,7 @@ static int run_loop(HvCpu *cpu, int one) {
             }
             if (m->stats_interval) { /* what the fill replaces: nothing (cold), another salt's entry, or another target */
                 uint64_t old = ent[0];
-                int kind = !old ? 0 : (old >> 48) != (tag >> 48) ? 1 : 2;
+                int kind = !(old >> 48) ? 0 : (old >> 48) != (tag >> 48) ? 1 : 2;
                 if (kind == 1) { /* another salt: is it still in use, or dead (dropped address space, reset)? */
                     uint32_t c = (uint32_t)(old >> 48);
                     int alive = kernel ? (c ^ 0xffff) == cpu->kernel_gen : cpu->asid_cid[cpu->cid_asid[c]] == c;

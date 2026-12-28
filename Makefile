@@ -14,7 +14,7 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_jit_cache \
         $(B)/test_encoding $(B)/test_undefined $(B)/test_pvg_surface $(B)/test_pvg_mapper $(B)/test_microphone $(B)/test_install_usb \
-        $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_usb_bounds $(B)/test_dns_bounds
+        $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_usb_bounds $(B)/test_dns_bounds $(B)/test_engine_bounds
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -226,8 +226,9 @@ test: all test-engine test-virtio-bounds
 # Engine and built-in service checks without the desktop restore tool or its external libraries.
 test-engine: $(TESTS) $(B)/test_bench $(B)/test_perf test-share test-microphone-preference
 	@ulimit -s 65520; for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
-	@ulimit -s 65520; for t in test_jit test_jit_cache test_mem test_mmu test_exc; do echo "== HV_COMPACT=0 $$t"; HV_COMPACT=0 $(B)/$$t || exit 1; done
+	@ulimit -s 65520; for t in test_jit test_jit_cache test_mem test_mmu test_exc test_engine_bounds; do echo "== HV_COMPACT=0 $$t"; HV_COMPACT=0 $(B)/$$t || exit 1; done
 	@ulimit -s 65520; echo "== HV_GROUPS=1 test_mem"; HV_GROUPS=1 $(B)/test_mem
+	@ulimit -s 65520; echo "== HV_TLBT=0 test_engine_bounds"; HV_TLBT=0 $(B)/test_engine_bounds
 	@ulimit -s 65520; echo "== $(B)/test_bench"; $(B)/test_bench; echo "== $(B)/test_perf"; $(B)/test_perf
 
 test-code-cache: $(B)/test_jit_region $(B)/test_jit $(B)/test_jit_cache

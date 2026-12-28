@@ -44,6 +44,10 @@ struct HvTlbStash;
 void hv_tlb_stash_seal(struct HvTlbStash *s); /* build Bloom filter for stashed entries */
 /* Empty the indirect-branch cache for all user (0) or for kernel (1) VAs. */
 void hv_ijc_reset(HvCpu *cpu, int kernel);
+/* Empty whole tables of it (a bit per block flags value), so nothing in them points at code any more. From the CPU's own
+   thread, or with every CPU stopped. */
+struct HvPerCpu;
+void hv_ijc_empty(struct HvPerCpu *p, uint32_t tables);
 /* The indirect-branch cache slot of a tag (VA ^ salt); translated code computes the same. */
 /* The cache is two-way: a tag's set is two entries, this one (way 0, the one
    filled last) and the next. */

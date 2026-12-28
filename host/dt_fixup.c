@@ -294,22 +294,23 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
     return off;
 }
 
-/* Read a node's name from its "name" property. Returns the name or NULL. */
-static const char *adt_node_name(const uint8_t *p, uint64_t avail) {
-    if (avail < 8) return NULL;
+/* Is a node's "name" property this name? Compared within the property's own bytes. */
+static int adt_node_named(const uint8_t *p, uint64_t avail, const char *want) {
+    if (avail < 8) return 0;
     uint32_t nprop = le32(p);
-    if (nprop > 4096) return NULL;
+    if (nprop > 4096) return 0;
     uint64_t off = 8;
     for (uint32_t i = 0; i < nprop; i++) {
-        if (off + 36 > avail) return NULL;
+        if (off + 36 > avail) return 0;
         const char *pname = (const char *)(p + off);
         uint32_t size = le32(p + off + 32) & 0x7fffffff;
         off += 36;
-        if (size > avail - off) return NULL;
-        if (memchr(pname, 0, 32) && !strcmp(pname, "name")) return (const char *)(p + off);
+        if (size > avail - off) return 0;
+        if (memchr(pname, 0, 32) && !strcmp(pname, "name"))
+            return size > strlen(want) && memcmp(p + off, want, strlen(want) + 1) == 0;
         off += (size + 3) & ~3u;
     }
-    return NULL;
+    return 0;
 }
 
 /* The value of a node's property `want`, or NULL; sets *out_size when found. */
@@ -403,8 +404,7 @@ static uint8_t *adt_find_path(uint8_t *root, uint64_t avail, const char *path, u
         for (uint32_t i = 0; i < nchild; i++) {
             if (cur_off + off + 8 > avail) return NULL;
             uint8_t *child = cur + off;
-            const char *cname = adt_node_name(child, avail - (cur_off + off));
-            if (cname && !strcmp(cname, name)) { cur = child; cur_off += off; found = 1; break; }
+            if (adt_node_named(child, avail - (cur_off + off), name)) { cur = child; cur_off += off; found = 1; break; }
             int dummy = 0;
             uint64_t child_size = adt_walk(child, avail - (cur_off + off), 0, &dummy, 0);
             if (!child_size) return NULL;

@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "audio_mac.h"
+#include "boot_args.h"
 #include "dispatch.h"
 #include "dt_fixup.h"
 #include "legacy_vmm.h"
@@ -103,19 +104,15 @@ int hv_vm_boot_display(HvBootDisplay *d) {
                 const uint16_t *h = (const uint16_t *)(ram + off);
                 if (h[0] < 2 || h[0] > 3 || h[1] < 1 || h[1] > 3) continue; /* boot_args: revision, version */
                 if (q[1] >> 40 != 0xfffffe || q[2] < VMAPPLE_MEM || q[2] >= VMAPPLE_MEM + size || q[3] == 0 || q[3] > size) continue;
-                uint64_t base = q[5], row = q[7], w = q[8], hh = q[9], depth = q[10];
-                if (w < 320 || w > 8192 || hh < 200 || hh > 8192 || row < w * 4 || (depth & 0xff) != 32) continue;
-                if (base < VMAPPLE_MEM || base - VMAPPLE_MEM + row * hh > size) continue;
-                boot_args_offset = off;
+                HvBootScreen screen;
+                if (hv_boot_screen(ram + off, size, &screen) == 0) boot_args_offset = off;
             }
         }
         if (!boot_args_offset) return -1;
-        const uint64_t *q = (const uint64_t *)(ram + boot_args_offset);
-        uint64_t base = q[5], row = q[7], w = q[8], hh = q[9];
-        if (q[1] >> 40 == 0xfffffe && w >= 320 && w <= 8192 && hh >= 200 && hh <= 8192 && base >= VMAPPLE_MEM &&
-            base - VMAPPLE_MEM + row * hh <= size) {
-            d->pixels = ram + (base - VMAPPLE_MEM);
-            d->width = (uint32_t)w, d->height = (uint32_t)hh, d->stride = (uint32_t)row;
+        HvBootScreen screen;
+        if (((const uint64_t *)(ram + boot_args_offset))[1] >> 40 == 0xfffffe && hv_boot_screen(ram + boot_args_offset, size, &screen) == 0) {
+            d->pixels = ram + screen.offset;
+            d->width = screen.width, d->height = screen.height, d->stride = screen.stride;
             return 0;
         }
     }
