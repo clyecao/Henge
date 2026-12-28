@@ -2499,21 +2499,22 @@ static const uint8_t *half_to_byte(void) {
     memcpy(&hx, (const uint8_t *)a + 0x24, 2), memcpy(&hy, (const uint8_t *)a + 0x26, 2);
     if (!w || !h || w > 512 || h > 512 || stride < (uint64_t)w * 4 || stride > 8192) return;
     uint8_t *bits = malloc((size_t)stride * h);
-    if (hv_pvg_lite_task_read(lite, 0, off, bits, (uint32_t)stride * h)) {
+    if (!bits || hv_pvg_lite_task_read(lite, 0, off, bits, (uint32_t)stride * h)) {
         free(bits);
         [self complain:@"pointer image unreadable"];
         return;
     }
-    free(cursor);
     MTLTextureDescriptor *ct = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
     ct.storageMode = MTLStorageModeShared;
     id<MTLTexture> glyph = [device newTextureWithDescriptor:ct];
     [glyph replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:bits bytesPerRow:(NSUInteger)stride];
+    if (pvg_env_get()->cursor_log) fprintf(stderr, "pvgcursor glyph %ux%u hot %d,%d stride %u first alpha %u\n", w, h, hx, hy, (uint32_t)stride, bits[(size_t)(h / 2) * stride + (size_t)(w / 2) * 4 + 3]);
     os_unfair_lock_lock(&screen_lock);
+    uint8_t *old = cursor;
     cursor = bits, cursor_w = w, cursor_h = h, cursor_stride = (uint32_t)stride, cursor_hot_x = hx, cursor_hot_y = hy;
     cursor_tex = glyph;
     os_unfair_lock_unlock(&screen_lock);
-    if (pvg_env_get()->cursor_log) fprintf(stderr, "pvgcursor glyph %ux%u hot %d,%d stride %u first alpha %u\n", w, h, hx, hy, (uint32_t)stride, bits[(size_t)(h / 2) * stride + (size_t)(w / 2) * 4 + 3]);
+    free(old); /* Readers hold screen_lock until they finish using the old image. */
     [self drawCursor];
 }
 
@@ -2569,12 +2570,19 @@ static int blend_cursor(uint8_t *bgra, uint32_t w, uint32_t h, uint32_t where, c
         [self screenChanged];
         return;
     }
-    if (!frame || !base) return;
+    os_unfair_lock_lock(&screen_lock);
+    if (!frame || !base) {
+        os_unfair_lock_unlock(&screen_lock);
+        return;
+    }
     uint32_t w = frame_w, h = frame_h;
     for (int y = drawn_y; y < drawn_y + drawn_h; y++) memcpy(frame + (size_t)y * w * 4 + (size_t)drawn_x * 4, base + (size_t)y * w * 4 + (size_t)drawn_x * 4, (size_t)drawn_w * 4);
     drawn_w = drawn_h = 0;
     const uint8_t *page = hv_pvg_lite_display_page(lite);
-    if (!page || !cursor || !(cursor_shown || page[0xe04])) return;
+    if (!page || !cursor || !(cursor_shown || page[0xe04])) {
+        os_unfair_lock_unlock(&screen_lock);
+        return;
+    }
     uint32_t where = __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE);
     if (pvg_env_get()->cursor_log) {
         static uint32_t last;
@@ -2586,6 +2594,7 @@ static int blend_cursor(uint8_t *bgra, uint32_t w, uint32_t h, uint32_t where, c
                      cursor_hot_x, cursor_hot_y, &x0, &y0, &x1, &y1)) {
         drawn_x = x0, drawn_y = y0, drawn_w = x1 - x0, drawn_h = y1 - y0;
     }
+    os_unfair_lock_unlock(&screen_lock);
 }
 
 static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
@@ -3030,12 +3039,15 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
             r->mapped_textures = nil;
             r->planar = nil;
             r->screen_tex = nil;
-            r->cursor_tex = nil;
             r->last_cb = nil;
             r->readback = r->test_readback = nil;
             free(r->frame); r->frame = NULL;
             free(r->base); r->base = NULL;
+            /* A display-state snapshot may still be reading the cursor. */
+            os_unfair_lock_lock(&r->screen_lock);
+            r->cursor_tex = nil;
             free(r->cursor); r->cursor = NULL;
+            os_unfair_lock_unlock(&r->screen_lock);
             for (NSValue *old in r->retired_frames) free(old.pointerValue);
             r->retired_frames = nil;
             free(cp.pend_src); cp.pend_src = NULL;
