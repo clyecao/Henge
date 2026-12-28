@@ -14,7 +14,7 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_jit_cache \
         $(B)/test_encoding $(B)/test_undefined $(B)/test_pvg_surface $(B)/test_pvg_mapper $(B)/test_microphone $(B)/test_install_usb \
-        $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_usb_bounds
+        $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_usb_bounds $(B)/test_dns_bounds
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -70,7 +70,14 @@ $(B)/test_share.dylib: host/share.c host/share.h | $(B)
 $(B)/test_battery_item: tests/test_battery_item.m tools/henge-battery.m tools/henge-battery.h host/share.h | $(B)
 	xcrun --sdk macosx clang -mmacosx-version-min=12.0 -fobjc-arc -Wall -Wextra -Ihost -Itools $(filter %.m,$^) -framework AppKit -o $@
 
-test-share: $(B)/test_share.dylib $(B)/test_battery_item
+$(B)/test_share_bounds: tests/test_share_bounds.c host/share.c host/share.h | $(B)
+	$(CC) $(CFLAGS) -DHV_SHARE_QUIET_SECONDS=5 tests/test_share_bounds.c host/share.c -o $@
+
+$(B)/test_dns_bounds: tests/test_dns_bounds.c $(ENGINE) $(DEV) $(B)/dns_proxy.o
+	$(CC) $(CFLAGS) $^ $(METAL_LIBS) -o $@
+
+test-share: $(B)/test_share.dylib $(B)/test_battery_item $(B)/test_share_bounds
+	$(B)/test_share_bounds
 	python3 tests/test_share.py $<
 	$(B)/test_battery_item
 .PHONY: test-share
