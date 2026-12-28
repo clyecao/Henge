@@ -91,8 +91,16 @@ test-apps: all apps
 	  if echo "$$out" | grep -q '^PASS HelloAppKit' && echo "$$out" | grep -q 'was never loaded'; then echo "ok   HelloAppKit on the toy AppKit, no real AppKit: $$(echo "$$out" | grep '^window')"; \
 	  else echo "FAIL HelloAppKit on the toy AppKit"; echo "$$out" | sed 's/^/  /'; fi
 
-$(B)/map_names: tests/map_names.c loader/tl_loader.c loader/tl_tlv.S loader/tl_stubs.m loader/tl_loader.h | $(B)
-	$(CC) $(CFLAGS) -fobjc-arc tests/map_names.c loader/tl_loader.c loader/tl_tlv.S loader/tl_stubs.m -framework Foundation -o $@
+$(B)/map_names: tests/map_names.c loader/tl_loader.c loader/tl_tlv.S loader/tl_bundle.m loader/tl_stubs.m loader/tl_loader.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc tests/map_names.c loader/tl_loader.c loader/tl_tlv.S loader/tl_bundle.m loader/tl_stubs.m -framework Foundation -o $@
+
+# Exercise the loader's bundle lookup in the IPA workflow without building every Mac app.
+.PHONY: test-bundle
+test-bundle: $(B)/map_names $(B)/tlrun $(B)/FW.app/Contents/MacOS/fwapp
+	$(B)/map_names
+	$(B)/tlrun $(B)/FW.app/Contents/MacOS/fwapp > $(B)/fwapp-loaded.txt
+	grep -Fx 'main bundle dev.henge.tl.fwapp' $(B)/fwapp-loaded.txt
+	grep -Fx 'PASS fwapp' $(B)/fwapp-loaded.txt
 
 test: all $(B)/map_names
 	@$(B)/map_names | sed 's/^PASS/ok  /'

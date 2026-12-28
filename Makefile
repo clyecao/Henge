@@ -225,6 +225,7 @@ test: all test-engine test-virtio-bounds
 
 # Engine and built-in service checks without the desktop restore tool or its external libraries.
 test-engine: $(TESTS) $(B)/test_bench $(B)/test_perf test-share test-microphone-preference
+	$(MAKE) -C tl test-bundle
 	@ulimit -s 65520; for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
 	@ulimit -s 65520; for t in test_jit test_jit_cache test_mem test_mmu test_exc test_engine_bounds; do echo "== HV_COMPACT=0 $$t"; HV_COMPACT=0 $(B)/$$t || exit 1; done
 	@ulimit -s 65520; echo "== HV_GROUPS=1 test_mem"; HV_GROUPS=1 $(B)/test_mem
