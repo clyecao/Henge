@@ -333,7 +333,7 @@ static void fill_ring(HvVirtioSnd *d) {
 static void take_tx(HvVirtioSnd *d) {
     HvVirtio *v = &d->vio;
     if (!(v->status & 4) || !v->q[TXQ].enabled) return;
-    while (d->ptail - d->phead < HV_VSND_PENDING) {
+    for (uint32_t left = v->q[TXQ].size; left && d->ptail - d->phead < HV_VSND_PENDING; left--) {
         if (hv_virtq_pop(v, TXQ, &d->pending[d->ptail % HV_VSND_PENDING]) <= 0) break;
         d->ptail++;
     }
@@ -347,7 +347,7 @@ void hv_virtio_snd_poll(HvVirtioSnd *d) {
        muted or unavailable. Never complete an empty period in a busy loop. */
     pthread_mutex_lock(&d->capture_mu);
     if ((v->status & 4) && v->q[RXQ].enabled) {
-        while (d->capture.tail - d->capture.head < HV_VSND_PENDING) {
+        for (uint32_t left = v->q[RXQ].size; left && d->capture.tail - d->capture.head < HV_VSND_PENDING; left--) {
             HvVirtqElem *e = &d->capture.pending[d->capture.tail % HV_VSND_PENDING];
             if (hv_virtq_pop(v, RXQ, e) <= 0) break;
             uint32_t stream = UINT32_MAX;
@@ -490,7 +490,7 @@ static void notify(HvVirtio *v, int q) {
     static HvVirtqElem e;
     if (q == CTLQ) {
         int any = 0;
-        while (hv_virtq_pop(v, q, &e) > 0) {
+        for (uint32_t left = v->q[q].size; left && hv_virtq_pop(v, q, &e) > 0; left--) {
             hv_virtq_push(v, q, &e, control(d, &e));
             any = 1;
         }
