@@ -69,6 +69,14 @@ int main(void) {
         }
         hv_pvg_metal_cursor_moved(metal);
         hv_pvg_metal_set_layer(metal, NULL);
+        if (!(cycle & 1)) {
+            hv_pvg_metal_unmap(metal, 1);
+            hv_pvg_metal_quiesce(metal);
+            if (hv_pvg_metal_queued(metal)) {
+                fprintf(stderr, "Metal queue still charged after draining commands and unmaps\n");
+                return 1;
+            }
+        }
         hv_pvg_metal_destroy(metal);
         if (mapper_work(cycle)) return 1;
         hv_vmapple_destroy(&board);

@@ -292,6 +292,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     /* Work the GPU has not finished. Stamps are given back in the order they came: the
        GPU's completion handlers run in the order of commit. */
     _Atomic int inflight;
+    _Atomic uint64_t queued; /* bytes waiting for the worker, including each dispatch block */
     _Atomic int stopping;
     dispatch_group_t completions;
     id<MTLCommandBuffer> last_cb;
@@ -594,7 +595,7 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
 @implementation HvReplay
 
 - (void)complain:(NSString *)what {
-    if ([complaints containsObject:what]) return;
+    if (complaints.count >= 4096 || [complaints containsObject:what]) return;
     [complaints addObject:what];
     fprintf(stderr, "hengevm: pvg-metal: %s\n", what.UTF8String);
 }
@@ -625,8 +626,16 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
         [self complain:[NSString stringWithFormat:@"function record tag %u, not 15", h.tag]];
         return nil;
     }
+    if (h.len > (64u << 20)) { /* a library of one function: hundreds of KB for the largest seen */
+        [self complain:[NSString stringWithFormat:@"library of %u bytes", h.len]];
+        return nil;
+    }
     NSMutableData *lib = [NSMutableData dataWithLength:h.len];
     if (hv_pvg_lite_task_read(lite, task, h.off, lib.mutableBytes, h.len)) return nil;
+    if (!hv_metallib_ok(lib.bytes, lib.length)) {
+        [self complain:@"library: its lists are not whole"];
+        return nil;
+    }
     /* iOS 17 refuses macOS's libraries as they are (a macOS 15 build, AIR 2.7): relabelled as iOS 17 ones
        (devices/metallib.c), header and the bitcode's target, it loads them. Stage 1 (the header alone) is not
        tried after the library as sent: iOS 17 loads such a library, but every pipeline made from it then fails
@@ -716,10 +725,17 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
 }
 
 - (id)makeSerialized:(uint64_t)at length:(uint32_t)size task:(uint32_t)task {
+    if (size < 4) { [self complain:@"serialized object without a tag"]; return nil; }
     NSMutableData *all = [NSMutableData dataWithLength:size];
     if (hv_pvg_lite_task_read(lite, task, at, all.mutableBytes, size)) return nil;
     const uint32_t *w = all.bytes;
     uint32_t tag = w[0];
+    uint32_t need = tag == 3 ? 28 : tag == 4 ? 16 : 0; /* a sampler; depth and stencil, whose two sides are there or not */
+    if (tag == 4 && size >= need) need += w[3] >> 5 & 1 ? 24 : w[3] >> 4 & 1 ? 12 : 0;
+    if (size < need) {
+        [self complain:[NSString stringWithFormat:@"serialized object tag %u of only %u bytes", tag, size]];
+        return nil;
+    }
     if ((tag == 0xe || tag == 0x33 || tag == 0xb) && (size < 16 || w[3] > size - 16)) { /* Apple's host checks this too */
         [self complain:[NSString stringWithFormat:@"pipeline %u: %u bytes of data in a %u-byte record", tag, size >= 16 ? w[3] : 0, size]];
         return nil;
@@ -1512,7 +1528,35 @@ typedef struct {
 #define U16(off) (*(const uint16_t *)(r.p + (off)))
 #define U64(off) ({ uint64_t _v; memcpy(&_v, r.p + (off), 8); _v; })
 
+/* The fewest bytes a call's record has: the end of the last field read at a fixed place, for the tags read below (0: none,
+   or a handler that looks at the size itself). A list's entries are counted where they are read. */
+static uint32_t call_bytes(uint32_t tag) {
+    static const uint8_t need[] = {
+        /* draws */
+        [0] = 20, [1] = 8, [2] = 26, [3] = 8, [4] = 34, [5] = 10, [6] = 24, [7] = 12, [8] = 32, [9] = 14, [10] = 48, [11] = 18, [12] = 46, [13] = 16,
+        [14] = 58, [15] = 22, [16] = 16, [17] = 28, [18] = 26, [19] = 38, [28] = 48, [29] = 18, [155] = 24, [162] = 72,
+        /* render state */
+        [24] = 6, [25] = 6, [27] = 8, [101] = 16, [104] = 4, [107] = 4, [108] = 12, [109] = 4, [110] = 8, [111] = 12, [112] = 8, [113] = 8, [114] = 8,
+        [115] = 4, [116] = 4, [117] = 32, [119] = 8, [122] = 20, [123] = 4, [124] = 4, [125] = 8, [126] = 12, [127] = 8, [128] = 8, [129] = 8,
+        [130] = 48, [134] = 4, [135] = 8, [137] = 8, [154] = 4, [157] = 8, [161] = 8, [164] = 12, [165] = 8, [166] = 20,
+        /* compute */
+        [200] = 48, [202] = 48, [203] = 8, [204] = 8, [206] = 8, [207] = 12, [208] = 4, [211] = 12, [212] = 4, [213] = 4,
+        /* blit */
+        [300] = 0x56, [301] = 0x20, [302] = 0x56, [303] = 0x58, [306] = 21, [307] = 4, [316] = 4, [317] = 4,
+        /* info */
+        [450] = 16, [451] = 0x2c, [457] = 16, [460] = 20, [461] = 16, [462] = 16, [463] = 16, [464] = 16, [466] = 16, [467] = 16, [468] = 16, [469] = 0x34,
+    };
+    return tag < sizeof need ? need[tag] : 0;
+}
+
+- (BOOL)complete:(uint32_t)tag rec:(Rec)r {
+    if (r.size >= call_bytes(tag)) return YES;
+    [self complain:[NSString stringWithFormat:@"command %u of only %u bytes skipped", tag, r.size]];
+    return NO;
+}
+
 - (id<MTLRenderCommandEncoder>)beginPass:(Rec)r task:(uint32_t)task commandBuffer:(id<MTLCommandBuffer>)cb {
+    if (r.size < 0x48) { [self complain:@"incomplete pass attachments"]; return nil; }
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
 #define ATTACH(a, o)                                                 \
     do {                                                             \
@@ -1595,7 +1639,7 @@ typedef struct {
             }
             for (uint32_t o = 0; o < r.size && o < 0x260; o += 32) {
                 fprintf(stderr, "passdump:   %03x:", o);
-                for (uint32_t k = o; k < o + 32 && k < r.size; k += 4) fprintf(stderr, " %08x", U32(k));
+                for (uint32_t k = o; k < o + 32 && k + 4 <= r.size; k += 4) fprintf(stderr, " %08x", U32(k));
                 fprintf(stderr, "\n");
             }
         }
@@ -1619,15 +1663,18 @@ typedef struct {
     if (tracing) {
         id<MTLTexture> c0 = d.colorAttachments[0].texture;
         MTLClearColor cc = d.colorAttachments[0].clearColor;
-        HvObject *co = [self object:U32(0x4c) task:task];
-        fprintf(stderr, "trace: pass c0 ref %u %lux%lu fmt %lu load %lu store %lu clear %.2f %.2f %.2f %.2f surface %s heap %d\n", U32(0x4c), (unsigned long)c0.width, (unsigned long)c0.height, (unsigned long)c0.pixelFormat, (unsigned long)d.colorAttachments[0].loadAction, (unsigned long)d.colorAttachments[0].storeAction, cc.red, cc.green, cc.blue, cc.alpha, co && co->surface ? "yes" : "no", c0.heap != nil);
+        uint32_t c0_ref = r.size >= 0x50 ? U32(0x4c) : 0;
+        HvObject *co = c0_ref ? [self object:c0_ref task:task] : nil;
+        fprintf(stderr, "trace: pass c0 ref %u %lux%lu fmt %lu load %lu store %lu clear %.2f %.2f %.2f %.2f surface %s heap %d\n", c0_ref, (unsigned long)c0.width, (unsigned long)c0.height, (unsigned long)c0.pixelFormat, (unsigned long)d.colorAttachments[0].loadAction, (unsigned long)d.colorAttachments[0].storeAction, cc.red, cc.green, cc.blue, cc.alpha, co && co->surface ? "yes" : "no", c0.heap != nil);
     }
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
     if (!e) {
         NSMutableString *m = [NSMutableString stringWithString:@"no render encoder:"];
         for (int i = 0; i < 8; i++) {
             MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i];
-            uint32_t ref = U32(0x4c + (uint32_t)i * 0x3c);
+            uint32_t at = 0x4c + (uint32_t)i * 0x3c;
+            if (at + 4 > r.size) break;
+            uint32_t ref = U32(at);
             if (ref) [m appendFormat:@" c%d ref %u %s %lux%lu fmt %lu load %lu store %lu usage %lu", i, ref, c.texture ? "ok" : "MISSING", (unsigned long)c.texture.width, (unsigned long)c.texture.height, (unsigned long)c.texture.pixelFormat, (unsigned long)c.loadAction, (unsigned long)c.storeAction, (unsigned long)c.texture.usage];
         }
         [m appendFormat:@" depth ref %u stencil ref %u", U32(0), U32(0x28)];
@@ -1655,18 +1702,19 @@ typedef struct {
 }
 
 - (void)render:(id<MTLRenderCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
+    if (![self complete:tag rec:r]) return;
     BOOL draw = tag <= 19 || tag == 28 || tag == 29 || tag == 155 || tag == 162;
     if (!pipeline_set && draw) return;
     if (tracing && draw) fprintf(stderr, "trace:  draw tag %u\n", tag);
     switch (tag) {
     case 24: { /* {fence, stages} */
         id f = [self get:U32(0) task:task];
-        if (f) [e updateFence:f afterStages:(MTLRenderStages)(U32(4) & 0xffff)];
+        if (f) [e updateFence:f afterStages:(MTLRenderStages)U16(4)];
         break;
     }
     case 25: {
         id f = [self get:U32(0) task:task];
-        if (f) [e waitForFence:f beforeStages:(MTLRenderStages)(U32(4) & 0xffff)];
+        if (f) [e waitForFence:f beforeStages:(MTLRenderStages)U16(4)];
         break;
     }
     case 27: /* {count, stages}, the heaps */
@@ -1684,7 +1732,7 @@ typedef struct {
     }
     case 125: case 110: case 157: { /* vertex, fragment, tile buffers: {index, count}, {ref, offset}... */
         uint32_t index = U32(0), count = U32(4);
-        if (count > 31) break;
+        if (index > 31 || count > 31 - index || r.size < 8 + count * 12ull) break;
         __unsafe_unretained id<MTLBuffer> buffers[31];
         id strong[31];
         NSUInteger offsets[31];
@@ -1714,7 +1762,7 @@ typedef struct {
     case 111: [e setFragmentBufferOffset:(NSUInteger)U64(4) atIndex:U32(0)]; break;
     case 114: case 161: { /* fragment, tile textures */
         uint32_t index = U32(0), count = U32(4);
-        if (count > 128) break;
+        if (index > 128 || count > 128 - index || r.size < 8 + count * 4ull) break;
         __unsafe_unretained id<MTLTexture> items[128];
         id strong[128];
         for (uint32_t i = 0; i < count; i++) {
@@ -1732,7 +1780,7 @@ typedef struct {
     }
     case 112: { /* fragment samplers */
         uint32_t index = U32(0), count = U32(4);
-        if (count > 16) break;
+        if (index > 16 || count > 16 - index || r.size < 8 + count * 4ull) break;
         __unsafe_unretained id<MTLSamplerState> items[16];
         id strong[16];
         for (uint32_t i = 0; i < count; i++) {
@@ -1795,7 +1843,7 @@ typedef struct {
     }
     case 129: { /* vertex textures: {index, count}, refs */
         uint32_t index = U32(0), count = U32(4);
-        if (count > 128) break;
+        if (index > 128 || count > 128 - index || r.size < 8 + count * 4ull) break;
         __unsafe_unretained id<MTLTexture> items[128];
         id strong[128];
         for (uint32_t i = 0; i < count; i++) {
@@ -1807,7 +1855,7 @@ typedef struct {
     }
     case 127: { /* vertex samplers */
         uint32_t index = U32(0), count = U32(4);
-        if (count > 16) break;
+        if (index > 16 || count > 16 - index || r.size < 8 + count * 4ull) break;
         __unsafe_unretained id<MTLSamplerState> items[16];
         id strong[16];
         for (uint32_t i = 0; i < count; i++) {
@@ -1819,7 +1867,7 @@ typedef struct {
     }
     case 113: case 128: { /* samplers with LOD clamps: {index, count}, refs, minimums, maximums */
         uint32_t index = U32(0), count = U32(4);
-        if (count > 16 || r.size < 8 + count * 12ull) break;
+        if (index > 16 || count > 16 - index || r.size < 8 + count * 12ull) break;
         __unsafe_unretained id<MTLSamplerState> items[16];
         id strong[16];
         float lo[16], hi[16];
@@ -1853,7 +1901,7 @@ typedef struct {
     }
     case 165: { /* vertex buffers with stride: {index, count}, {ref, offset, stride}... */
         uint32_t index = U32(0), count = U32(4);
-        if (count > 31 || r.size < 8 + count * 20ull) break;
+        if (index > 31 || count > 31 - index || r.size < 8 + count * 20ull) break;
         __unsafe_unretained id<MTLBuffer> buffers[31];
         id strong[31];
         NSUInteger offsets[31], strides[31];
@@ -2039,6 +2087,7 @@ typedef struct {
 
 /* Compute calls. Tags start at 200. */
 - (void)compute:(id<MTLComputeCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
+    if (![self complete:tag rec:r]) return;
     if (!pipeline_set && (tag == 200 || tag == 202)) return;
     switch (tag) {
     case 209: {
@@ -2072,7 +2121,7 @@ typedef struct {
     }
     case 203: {
         uint32_t index = U32(0), count = U32(4);
-        if (count > 31) break;
+        if (index > 31 || count > 31 - index || r.size < 8 + count * 12ull) break;
         __unsafe_unretained id<MTLBuffer> buffers[31];
         id strong[31];
         NSUInteger offsets[31];
@@ -2098,7 +2147,7 @@ typedef struct {
         break;
     case 206: {
         uint32_t index = U32(0), count = U32(4);
-        if (count > 128) break;
+        if (index > 128 || count > 128 - index || r.size < 8 + count * 4ull) break;
         __unsafe_unretained id<MTLTexture> items[128];
         id strong[128];
         for (uint32_t i = 0; i < count; i++) {
@@ -2116,7 +2165,7 @@ typedef struct {
     }
     case 204: {
         uint32_t index = U32(0), count = U32(4);
-        if (count > 16) break;
+        if (index > 16 || count > 16 - index || r.size < 8 + count * 4ull) break;
         __unsafe_unretained id<MTLSamplerState> items[16];
         id strong[16];
         for (uint32_t i = 0; i < count; i++) {
@@ -2150,6 +2199,7 @@ typedef struct {
 
 /* Blit calls. Tags start at 300. */
 - (void)blit:(id<MTLBlitCommandEncoder>)e tag:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
+    if (![self complete:tag rec:r]) return;
     switch (tag) {
     case 316: {
         id f = [self get:U32(0) task:task];
@@ -2169,7 +2219,7 @@ typedef struct {
         MTLOrigin origin;
         memcpy(&size, r.p + 0x20, sizeof size), memcpy(&origin, r.p + 0x38, sizeof origin);
         [e copyFromBuffer:b sourceOffset:(NSUInteger)U64(8) sourceBytesPerRow:(NSUInteger)U64(0x10) sourceBytesPerImage:(NSUInteger)U64(0x18) sourceSize:size
-                toTexture:t destinationSlice:U16(0x50) destinationLevel:U16(0x52) destinationOrigin:origin options:(MTLBlitOption)U32(0x54)];
+                toTexture:t destinationSlice:U16(0x50) destinationLevel:U16(0x52) destinationOrigin:origin options:(MTLBlitOption)(r.size >= 0x58 ? U32(0x54) : U16(0x54))];
         break;
     }
     case 301: { /* buffer to buffer */
@@ -2220,6 +2270,8 @@ typedef struct {
    450, {ref, buffer ref, offset}. The guest's Metal puts these real host values
    into its argument buffers. */
 - (void)info:(uint32_t)tag rec:(Rec)r task:(uint32_t)task {
+    if (![self complete:tag rec:r]) return;
+    if (tag < 450 || !call_bytes(tag)) return;
     uint32_t ref = U32(0), bufref = U32(4);
     uint64_t off = U64(8);
     if (tag == 451 || tag == 469) { /* how big a texture would be in a heap: {description, buffer ref, offset} */
@@ -2227,9 +2279,9 @@ typedef struct {
         if (r.size < at + 12) return;
         MTLTextureDescriptor *t = tag == 451 ? descriptor_v1(r.p) : descriptor_v2(r.p);
         HvObject *to = [self object:U32(at) task:task];
-        refresh_pages(self, task, to);
+        if (to) refresh_pages(self, task, to);
         uint64_t where = U64(at + 4);
-        if (!to || !to->mapped || where + 16 > to->length) { [self complain:@"heap size query: no buffer"]; return; }
+        if (!to || !to->mapped || where > to->length || 16 > to->length - where) { [self complain:@"heap size query: no buffer"]; return; }
         MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:t];
         uint64_t v[2] = {sa.size, sa.align};
         memcpy(to->mapped + where, v, 16);
@@ -2239,10 +2291,12 @@ typedef struct {
         bufref = U32(8);
         off = U64(12);
     }
+    /* An object lookup may remap its backing buffer. Resolve the output pointer last. */
+    HvObject *asked = [self object:ref task:task];
+    id obj = asked ? asked->object : nil;
     HvObject *to = [self object:bufref task:task];
     if (to) refresh_pages(self, task, to);
-    uint8_t *out = to && to->mapped && off + 28 <= to->length ? to->mapped + off : NULL;
-    id obj = [self get:ref task:task];
+    uint8_t *out = to && to->mapped && off <= to->length && 28 <= to->length - off ? to->mapped + off : NULL;
     if (!out || !obj) {
         [self complain:[NSString stringWithFormat:@"info %u: ref %u buffer %u (%s, %llu bytes) offset %llu: %s", tag, ref, bufref,
                         !to ? "unknown" : to->mapped ? "mapped" : "not mapped", to ? to->length : 0, off, out ? "no object" : "no buffer"]];
@@ -2272,10 +2326,7 @@ typedef struct {
         break;
     }
     case 463: { /* heap: where the whole of it is */
-        id<MTLHeap> h = obj;
-        HvObject *ho = [self object:ref task:task];
-        uint64_t a = ho && ho->heap_whole ? ho->heap_whole.gpuAddress : 0;
-        (void)h;
+        uint64_t a = asked->heap_whole ? asked->heap_whole.gpuAddress : 0;
         memcpy(out, &a, 8);
         break;
     }
@@ -2380,7 +2431,7 @@ typedef struct {
         uint64_t off, blen;
         memcpy(&off, bufs + b * 16, 8);
         memcpy(&blen, bufs + b * 16 + 8, 8);
-        if (blen > (64u << 20) || blen < 8) continue;
+        if (blen > (64u << 20) || blen < 8 || off > UINT64_MAX - blen) continue;
         if (blen > cmd_scratch_cap) {
             uint8_t *nb = realloc(cmd_scratch, (size_t)blen);
             if (!nb) continue;
@@ -2393,34 +2444,41 @@ typedef struct {
         memcpy(&seglen, p, 4), memcpy(&info, p + 4, 4);
         p += 8;
         if ((info & 0xff) == 5) { /* protection options, then the real header */
+            if (end - p < 16) continue;
             p += 8;
-            if (p + 8 > end) continue;
             memcpy(&seglen, p, 4), memcpy(&info, p + 4, 4);
             p += 8;
         }
         uint32_t type = info & 0xff, cont = (info >> 8) & 0xff, more = (info >> 16) & 0xff;
-        if (p + seglen < end) end = p + seglen;
+        if (seglen < end - p) end = p + seglen;
         if (!cont && e) { [e endEncoding]; e = nil; }
         if (type > 2) {
             const uint8_t *q = p;
-            while (q + 8 <= end) {
+            while (end - q >= 8) {
                 uint32_t tag = *(const uint32_t *)q, sz = *(const uint32_t *)(q + 4);
-                if (sz < 8 || q + sz > end) break;
+                if (sz < 8 || sz > end - q) break;
                 Rec r = {q + 8, sz - 8};
-                if (type == 4) [self info:tag rec:r task:task];
-                else [self complain:[NSString stringWithFormat:@"encoder type %u command %u (%u bytes) skipped", type, tag, sz]];
+                if (type == 4) {
+                    @try {
+                        [self info:tag rec:r task:task];
+                    } @catch (NSException *x) {
+                        [self complain:[NSString stringWithFormat:@"info %u: exception: %@", tag, x.reason]];
+                        failed++;
+                    }
+                } else [self complain:[NSString stringWithFormat:@"encoder type %u command %u (%u bytes) skipped", type, tag, sz]];
                 q += sz;
             }
             continue;
         }
+        if (e && type != etype) { [e endEncoding]; e = nil; }
         if (!e && type == 1) e = [cb computeCommandEncoder], pipeline_set = NO;
         if (!e && type == 2) e = [cb blitCommandEncoder];
         etype = type;
         @try {
-            while (p + 8 <= end) {
+            while (end - p >= 8) {
                 uint32_t tag, size;
                 memcpy(&tag, p, 4), memcpy(&size, p + 4, 4);
-                if (size < 8 || p + size > end) break;
+                if (size < 8 || size > end - p) break;
                 Rec r = {p + 8, size - 8};
                 if (etype == 0 && tag >= 30 && tag <= 36) { /* these describe the pass that follows */
                     if (tag == 30 && size >= 12) pre_raster_samples = U32(0);
@@ -3022,7 +3080,7 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         r->screen_dirty = NO;
         os_unfair_lock_unlock(&r->screen_lock);
         /* No CPU can enqueue more work. Delayed presentation blocks see
-           stopping before touching guest memory; already queued work drains. */
+           stopping before touching guest memory. Queued commands release their copies. */
         dispatch_sync(r->worker, ^{ r->late = NO; });
         dispatch_sync(r->presenter, ^{});
         id<MTLCommandBuffer> fence = [r->queue commandBuffer];
@@ -3056,13 +3114,18 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
     }
 }
 
+/* Estimated block and allocation overhead per item, in addition to any command payload. */
+#define QUEUED_EACH 256ull
 void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *cmd, uint32_t len) {
     HvReplay *r = (__bridge HvReplay *)m;
+    if (!cmd || len < 12) { free(cmd); return; }
+    atomic_fetch_add(&r->queued, len + QUEUED_EACH);
     dispatch_async(r->worker, ^{
-        @autoreleasepool {
+        if (atomic_load(&r->stopping)) free(cmd);
+        else @autoreleasepool {
             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
-            const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + 12 + skip);
             uint32_t n = len > 12 + skip ? len - 12 - skip : 0;
+            const uint32_t *args = (const uint32_t *)((const uint8_t *)cmd + len - n);
             BOOL gpu_completes = NO;
             @try {
                 if ((op == 0x43 || op == 0x45) && n >= 12) {
@@ -3120,7 +3183,13 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
             if (!gpu_completes) [r finishChannel:ch stamp:cmd[2]];
             free(cmd);
         }
+        atomic_fetch_sub(&r->queued, len + QUEUED_EACH);
     });
+}
+
+uint64_t hv_pvg_metal_queued(HvPvgMetal *m) {
+    HvReplay *r = (__bridge HvReplay *)m;
+    return atomic_load(&r->queued);
 }
 
 void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {
@@ -3162,6 +3231,7 @@ void hv_pvg_metal_cursor_moved(HvPvgMetal *m) {
 
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
     HvReplay *r = (__bridge HvReplay *)m;
+    atomic_fetch_add(&r->queued, QUEUED_EACH);
     dispatch_async(r->worker, ^{
         /* The last mapping of a shared multi-plane surface takes its table entry along: the entry holds the host
            IOSurface (4K video frames are 27-65 MB of Henge's own memory), and the guest reuses its memory for others. */
@@ -3181,6 +3251,7 @@ void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) {
         }
         [r->surfaces removeObjectForKey:@(mapping)];
         [r->mapped_textures removeObjectForKey:@(mapping)];
+        atomic_fetch_sub(&r->queued, QUEUED_EACH);
     });
 }
 

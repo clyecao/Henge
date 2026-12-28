@@ -16,6 +16,7 @@ static uint8_t *ram;
 static int checks, failures, unmaps, destroyed, pending;
 static struct { HvPvgLite *lite; uint64_t index; } completions[32];
 static int renderer;
+static int stall_after;
 
 static void check(const char *what, int ok) {
     checks++;
@@ -36,6 +37,7 @@ void hv_pvg_metal_after_gpu(HvPvgMetal *m, HvPvgLite *p, uint64_t index) {
     completions[pending++].index = index;
 }
 void hv_pvg_metal_unmap(HvPvgMetal *m, uint32_t mapping) { unmaps++; }
+uint64_t hv_pvg_metal_queued(HvPvgMetal *m) { return stall_after && unmaps >= stall_after ? 64ull << 20 : 0; }
 void hv_pvg_metal_quiesce(HvPvgMetal *m) {
     for (int i = 0; i < pending; i++) if (completions[i].lite) finish((unsigned)i);
 }
@@ -109,6 +111,21 @@ int main(void) {
     check("restore brings back completed index", done() == 9);
     submit(10, 2);
     check("restored mapper does not skip an unmap", unmaps == 6 && done() == 9);
+    finish((unsigned)pending - 1);
+    int before = pending;
+    stall_after = 7;
+    uint32_t *ring = (uint32_t *)ram;
+    for (int i = 10; i < 13; i++) ring[(i % RING_SIZE) * 4] = 2;
+    wr(0x1018, 13);
+    check("a partial unmap batch waits for its fence", unmaps == 7 && done() == 10 && pending == before + 1);
+    wr(0x1018, 13);
+    hv_pvg_lite_poll(lite);
+    check("no replay or early release under pressure", unmaps == 7 && done() == 10 && pending == before + 1);
+    stall_after = 0;
+    hv_pvg_lite_poll(lite);
+    check("resume at first unsubmitted entry", unmaps == 9 && done() == 10 && pending == before + 2);
+    finish((unsigned)before);
+    check("first fence releases the prefix only", done() == 11);
     free(saved);
     hv_pvg_lite_destroy(lite);
     check("destroy drains outstanding callbacks before freeing mapper", destroyed == 1 && !completions[pending - 1].lite);
