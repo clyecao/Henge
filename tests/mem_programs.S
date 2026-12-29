@@ -355,6 +355,20 @@ PROGRAM groups
     ldr x12, [x12, #-8]
 END groups
 
+// Exercise SP as a base with zero, signed and split immediates, and both writebacks.
+PROGRAM stack_offsets
+    stp x1, x2, [sp, #-32]!
+    ldr x3, [sp]
+    ldur x4, [sp, #8]
+    str x5, [sp, #4104]
+    ldr x6, [sp, #4104]
+    ldp x7, x8, [sp], #32
+    ldur x9, [sp, #-24]
+    stp x3, x4, [x0]
+    stp x6, x7, [x0, #16]
+    stp x8, x9, [x0, #32]
+END stack_offsets
+
 PROGRAM mmio
     str w1, [x0]
     ldr w2, [x0, #4]

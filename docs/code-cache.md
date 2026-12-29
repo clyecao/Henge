@@ -26,6 +26,18 @@ size and guest RAM allocation do not change with the segment count; tracking
 segments does require additional host bookkeeping memory. Start from a cold
 boot when comparing modes, using the same CPU, RAM, display, and workload.
 
+For a short diagnostic run, add `HV_STATS=10` to log engine counters at
+roughly ten-second intervals. The default is `0` (off). Each CPU 0 run
+starts a fresh sampling interval. Henge's separate session log reports
+dispatcher entries and display submissions per elapsed second. Chained
+blocks can bypass the dispatcher, and display submissions can precede
+actual presentation.
+
+Add `HV_STATS_DEEP=1` only when investigating block hash chains, repeat
+translations, system registers or branch misses. It adds extra page walks
+and scans the block table. Remove the overrides and relaunch Henge after
+profiling.
+
 The statistics include segment evictions, time spent reclaiming blocks,
 detaching exits and synchronizing instructions, and full flushes. Compare
 pause time and translation work as well as counts: smaller segments can cause

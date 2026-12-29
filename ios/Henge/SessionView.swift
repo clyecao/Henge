@@ -484,7 +484,7 @@ struct SessionView: View {
                 Section(phase) {
                     LabeledContent("CPUs on", value: "\(cpusOn) of \(cpus)")
                     LabeledContent("Temperature", value: Self.thermalLabel(thermalState))
-                    LabeledContent("Translated blocks", value: String(format: "%.1f M/s", blocksPerSecond / 1e6))
+                    LabeledContent("Dispatcher entries", value: String(format: "%.1f M/s", blocksPerSecond / 1e6))
                     LabeledContent("Network frames", value: "\(framesOut) out, \(framesIn) in")
                     LabeledContent("Up", value: "\(Int(Date().timeIntervalSince(started))) s")
                 }
@@ -653,22 +653,27 @@ struct SessionView: View {
         var used = mac
         used.lastUsed = started
         Machines.shared.update(used)
-        var lastBlocks = henge_vm_blocks()
-        var lastTime = Date()
-        var lastGPUFrames = henge_vm_gpu_frames()
+        var lastSample: (time: TimeInterval, blocks: UInt64)?
+        var logStart: (time: TimeInterval, blocks: UInt64, frames: UInt64)?
         var tick = 0
         while !Task.isCancelled {
             state = henge_vm_state()
             if state == 3 || state == 4 { /* starting, stopping, or paused while Henge is in the background */
+                lastSample = nil
+                logStart = nil
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 continue
             }
             cpusOn = henge_vm_cpus_on()
             userCode = userCode || henge_vm_guest_el0() != 0
-            let now = Date(), blocks = henge_vm_blocks()
-            blocksPerSecond = Double(blocks &- lastBlocks) / max(now.timeIntervalSince(lastTime), 0.001)
-            lastBlocks = blocks
-            lastTime = now
+            let now = ProcessInfo.processInfo.systemUptime, blocks = henge_vm_blocks()
+            if let lastSample, now > lastSample.time, blocks >= lastSample.blocks {
+                blocksPerSecond = Double(blocks - lastSample.blocks) / (now - lastSample.time)
+            } else {
+                blocksPerSecond = 0
+                logStart = nil
+            }
+            lastSample = (now, blocks)
             framesOut = henge_vm_net_frames(1)
             framesIn = henge_vm_net_frames(0)
             helperRunning = Sharing.helperRunning
@@ -694,14 +699,21 @@ struct SessionView: View {
                 break
             }
             tick += 1
-            if tick % 10 == 0 {
+            // Average both counters over the same elapsed interval, including scheduling delays.
+            if let start = logStart, now - start.time >= 10 {
+                let elapsed = now - start.time
                 let gpuFrames = henge_vm_gpu_frames()
-                HengeLog.log("perf", "blocks/s \(String(format: "%.0f", blocksPerSecond)), GPU frames/10s \(gpuFrames &- lastGPUFrames), "
-                             + "network tx \(framesOut), rx \(framesIn), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
-                             + "thermal \(Self.thermalLabel(heat))")
-                lastGPUFrames = gpuFrames
-                JITBootstrap.releaseLingeringDebugger()
+                if gpuFrames >= start.frames {
+                    let rates = String(format: "dispatches/s %.0f, GPU submissions/s %.1f over %.2f s",
+                                       Double(blocks - start.blocks) / elapsed, Double(gpuFrames - start.frames) / elapsed, elapsed)
+                    HengeLog.log("perf", "\(rates), network tx \(framesOut), rx \(framesIn), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
+                                 + "thermal \(Self.thermalLabel(heat))")
+                }
+                logStart = (now, blocks, gpuFrames)
+            } else if logStart == nil {
+                logStart = (now, blocks, henge_vm_gpu_frames())
             }
+            if tick % 10 == 0 { JITBootstrap.releaseLingeringDebugger() }
             if tick == 60 && !stillWallpaperTipShown { // about when the desktop is up after a login
                 stillWallpaperTipShown = true
                 showWallpaperTip = true

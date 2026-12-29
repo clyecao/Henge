@@ -603,10 +603,10 @@ static void put_helper(Emit *e, uint64_t pc, uint32_t insn, uint32_t op) {
     put(e, LDR_X(0, 28, 0));
 }
 
-/* d = n + imm for |imm| < 2^24; n and d are general registers, never SP. */
+/* d = n + imm for |imm| < 2^24. ADD/SUB immediate take register 31 as SP. */
 static void put_add_imm(Emit *e, int d, int n, int64_t imm) {
     if (imm == 0) {
-        if (d != n) put(e, MOV_X(d, n));
+        if (d != n) put(e, n == 31 ? ADD_SP_TO(d) : MOV_X(d, n));
         return;
     }
     uint32_t op = imm < 0 ? 0xd1000000u : 0x91000000u;
@@ -1116,10 +1116,7 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         /* The whole range: A = base + lo, then the usual check for hi - lo bytes. */
         int64_t lo = grp->lo, len = grp->hi - grp->lo;
         int ch = A; /* the register the check reads: base + lo */
-        if (op.rn == 31) {
-            if (lo) put_add_imm(e, A, 31, lo); /* ADD/SUB (immediate) read SP as register 31 */
-            else put(e, ADD_SP_TO(A));
-        } else if (lo) {
+        if (op.rn == 31 || lo) {
             put_add_imm(e, A, op.rn, lo);
         } else {
             ch = op.rn;
@@ -1152,6 +1149,9 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         /* the address is in A already */
     } else if (literal) {
         put_lit(e, A, pc + op.imm);
+    } else if (sp_base && (op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_PRE)) {
+        /* Fold SP into the address calculation. Writeback still follows a successful access. */
+        put_add_imm(e, A, 31, op.imm);
     } else {
         if (base_stolen) {
             put(e, sp_base ? ADD_SP_TO(A) : LDR_X(A, 28, slot_of(op.rn)));
@@ -1985,8 +1985,8 @@ static int group_op(const HvMemOp *op) {
 
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
     e->ngrp = 0;
-    memset(e->gid, -1, sizeof e->gid);
     if (e->nogroup || e->slow_mem) return;
+    memset(e->gid, -1, sizeof e->gid);
     int cur[32];
     int64_t delta[32];
     for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
@@ -2100,13 +2100,14 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t max, int nogroup);
 
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *guest, uint32_t avail) {
-    /* Another CPU may write these words meanwhile, and a word is looked at more than once (planned,
-       then translated, then copied): all of it works on one reading. */
-    uint32_t code[HV_MAX_BLOCK_INSNS], max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
-    for (uint32_t i = 0; i < max; i++) code[i] = __atomic_load_n(&guest[i], __ATOMIC_RELAXED);
+    uint32_t snapshot[HV_MAX_BLOCK_INSNS], max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
+    const uint32_t *code = guest;
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
     if (hv_knob[HV_K_GROUPS]) {
+        /* Planning, fallback copies and any retry must see the same guest instructions. */
+        for (uint32_t i = 0; i < max; i++) snapshot[i] = __atomic_load_n(&guest[i], __ATOMIC_RELAXED);
+        code = snapshot;
         if (translate_emit(m, b, code, max, 0) == 0) return 0;
         hv_translate_discard_slots(m);
     }
@@ -2143,7 +2144,9 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->u_prev = e->u_live, e->u_live = 0;
         uint32_t n0 = e->n;
         HvInsnKind k = 0;
-        ended = translate_one(e, code[i], pc, &k);
+        /* Plain blocks read each guest word once and stop at the first block end. */
+        uint32_t insn = __atomic_load_n(&code[i], __ATOMIC_RELAXED);
+        ended = translate_one(e, insn, pc, &k);
         if (m->stats_interval) {
             m->stats.kind_insns[k & 15]++;
             m->stats.kind_words[k & 15] += e->n - n0;

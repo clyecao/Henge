@@ -2,6 +2,7 @@
 
 #include <pthread.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "boot_args.h"
@@ -9,6 +10,7 @@
 #include "exception.h"
 #include "memop.h"
 #include "mmu.h"
+#include "translate.h"
 
 /* What a guest can ask of the engine at the edges: lengths, addresses that look like an empty table
    entry, instruction words the CPU does not have, FPCR's trap bits, and two CPU_ONs at once. And the boot
@@ -112,6 +114,30 @@ static int empty_entries(void) {
     }
     check("empty return tables", "tables a return to the salt matches", bad, 0);
     return failures == before;
+}
+
+/* A guard page makes a read past the block end observable. The grouped path
+   deliberately snapshots all available words, so exercise its real page bound. */
+static void block_fetch(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *mem = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED || mprotect(mem + page, page, PROT_NONE)) exit(1);
+    uint32_t *word = (uint32_t *)(mem + page) - 1;
+    HvBlock block = {.va = 0x10000, .pa = 0x10000};
+    int groups = hv_knob[HV_K_GROUPS];
+    uint64_t stop = m.stop_pc;
+    for (int i = 0; i < 3; i++) {
+        hv_knob[HV_K_GROUPS] = i == 2;
+        *word = i == 0 ? 0xd65f03c0 : 0xd503201f; /* RET or NOP */
+        m.stop_pc = i == 1 ? block.va + 4 : 0;
+        uint32_t avail = i == 2 ? 1 : HV_MAX_BLOCK_INSNS;
+        check("block fetch", "emit", hv_translate_emit(&m, &block, word, avail), 0);
+        check("block fetch", "instructions", block.ninsns, 1);
+        hv_translate_discard_slots(&m);
+    }
+    m.stop_pc = stop;
+    hv_knob[HV_K_GROUPS] = groups;
+    munmap(mem, 2 * page);
 }
 
 static void ordered_alignment(void) {
@@ -287,6 +313,7 @@ int main(void) {
                        (void *)(uintptr_t)bounds_programs_begin, 1);
     hv_machine_add_ram(&m, ADDR(stack), 65536, stack, 0);
     phys_lengths();
+    block_fetch();
     if (empty_entries()) odd_addresses(); /* a match goes to a wild host address */
     ordered_alignment();
     dropped_code();

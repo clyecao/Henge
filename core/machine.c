@@ -106,6 +106,8 @@ static int init_rest(HvMachine *m) {
         pthread_mutex_init(&m->percpu[i].req_mu, NULL);
     }
     m->locks_initialized = 1;
+    const char *deep = getenv("HV_STATS_DEEP");
+    if (deep && atoi(deep)) m->stats_deep = calloc(1, sizeof *m->stats_deep);
     m->no_fast_resume = getenv("HV_NO_FAST_RESUME") != NULL;
     m->psci_log = getenv("HV_PSCI_LOG") != NULL;
     /* The TLB layout (cpu.h): HV_TLBT from the environment here too, so the Mac tool and the tests can pick it. */
@@ -449,6 +451,7 @@ void hv_machine_free(HvMachine *m) {
     free(m->chunk_seg);
     free(m->chunk_next);
     free(m->hash_seen);
+    free(m->stats_deep);
     for (int i = 0; i < HV_JIT_MAX_SEGS; i++) free(m->seg_slots[i]);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         /* hv_run keeps a thread send right for statistics; CPU workers have ended. */

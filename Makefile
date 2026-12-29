@@ -238,7 +238,7 @@ test-engine: $(TESTS) $(B)/test_bench $(B)/test_perf test-share test-microphone-
 	@ulimit -s 65520; for t in test_jit test_jit_cache test_mem test_mmu test_exc test_engine_bounds; do echo "== HV_COMPACT=0 $$t"; HV_COMPACT=0 $(B)/$$t || exit 1; done
 	@ulimit -s 65520; echo "== HV_GROUPS=1 test_mem"; HV_GROUPS=1 $(B)/test_mem
 	@ulimit -s 65520; echo "== HV_TLBT=0 test_engine_bounds"; HV_TLBT=0 $(B)/test_engine_bounds
-	@ulimit -s 65520; echo "== $(B)/test_bench"; $(B)/test_bench; echo "== $(B)/test_perf"; $(B)/test_perf
+	@ulimit -s 65520; echo "== $(B)/test_bench"; $(B)/test_bench || exit 1; echo "== $(B)/test_perf"; $(B)/test_perf
 
 test-code-cache: $(B)/test_jit_region $(B)/test_jit $(B)/test_jit_cache
 	$(B)/test_jit_region

@@ -32,10 +32,10 @@ fib_b:
 9:
 END bench_calls
 
-// Loads and stores: read-modify-write a 8 KB buffer below SP, 256 times.
+// Keep the 8 KiB buffer clear of the native harness's register save below SP.
 PROGRAM bench_mem
     mov x9, #256
-3:  sub x1, sp, #8192
+3:  sub x1, sp, #12288
     mov x2, #1024
     mov x3, #0
 4:  ldr x4, [x1]

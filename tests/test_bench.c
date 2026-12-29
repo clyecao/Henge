@@ -38,6 +38,8 @@ int main(void) {
     uint8_t *stack = aligned_alloc(16384, 65536);
     hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0);
     uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    uint8_t *buffer = (uint8_t *)(uintptr_t)(sp - 12288); /* bench_mem in bench_programs.S */
+    uint8_t expected[8192];
     int failed = 0;
     for (size_t i = 0; i < sizeof programs / sizeof programs[0]; i++) {
         const TestProgram *p = &programs[i];
@@ -46,20 +48,31 @@ int main(void) {
         seed_cpu(&init, i + 1, sp);
         double tn = 1e9, tj = 1e9;
         uint64_t entries = 0, slow = 0;
+        int bad = 0;
+        int memory = p->start == (const void *)bench_mem;
         for (int k = 0; k < 5; k++) {
+            if (memory) memset(buffer, 0x5a, sizeof expected);
             double t0 = now_ms();
             native = init;
             hv_native_run(&native, p->native);
             double t1 = now_ms();
-            uint64_t b0 = m.stats.blocks, s0 = m.stats.helper[HV_OP_MEM];
+            if (memory) {
+                memcpy(expected, buffer, sizeof expected);
+                memset(buffer, 0x5a, sizeof expected);
+            }
+            uint64_t b0 = m.stats.blocks, s0 = m.stat_slow_mem;
+            double j0 = now_ms();
             if (run_jit(&m, p, &init, &jit, at_el0)) return 1;
-            entries = m.stats.blocks - b0;
-            slow = m.stats.helper[HV_OP_MEM] - s0;
             double t2 = now_ms();
+            bad |= native.x[0] != jit.x[0] || native.x[5] != jit.x[5];
+            if (memory) bad |= memcmp(expected, buffer, sizeof expected) != 0;
             if (t1 - t0 < tn) tn = t1 - t0;
-            if (k && t2 - t1 < tj) tj = t2 - t1; /* the first JIT run includes translation */
+            if (k && t2 - j0 < tj) { /* the first JIT run includes translation */
+                tj = t2 - j0;
+                entries = m.stats.blocks - b0;
+                slow = m.stat_slow_mem - s0;
+            }
         }
-        int bad = i != 1 && (native.x[0] != jit.x[0] || native.x[5] != jit.x[5]); /* bench_mem's results depend on the buffer's earlier contents */
         printf("%-15s native %7.3f ms  jit %7.3f ms  %5.2fx  (%llu dispatcher entries, %llu slow loads/stores)%s\n", p->name, tn, tj, tj / tn,
                (unsigned long long)entries, (unsigned long long)slow, bad ? "  WRONG RESULT" : "");
         failed += bad;

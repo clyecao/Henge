@@ -364,7 +364,6 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         m->stats.translated_insns += nb.ninsns;
     }
     /* ...and place it in the region (space is reserved atomically, so no lock either)... */
-    size_t used0 = m->jit.used;
     if (hv_translate_place(m, &nb) != 0) { /* JIT region full: make room */
         hv_translate_discard_slots(m);
         pthread_mutex_lock(&m->tr_mu);
@@ -401,9 +400,8 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b = alloc_block_in_seg(m, seg);
     *b = nb;
     m->stats.translations++;
-    if (m->stats_interval) {
-        m->stats.translated_words += m->jit.used - used0;
-        static uint64_t seen_va[1 << 18], seen_vapa[1 << 18]; /* was this code translated before? (hashed, so approximate) */
+    if (m->stats_interval && m->stats_deep) {
+        uint64_t *seen_va = m->stats_deep->seen_va, *seen_vapa = m->stats_deep->seen_vapa;
         uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 40);
         uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
         if (seen_va[hv >> 6] >> (hv & 63) & 1) m->stats.retrans_va++;
@@ -514,9 +512,6 @@ static void *fast_resume(HvCpu *cpu) {
     return code;
 }
 
-/* Blocks call this through hv_helper_entry. Returns 1 to leave the block. */
-static uint64_t reg_hist[65536]; /* --stats: MRS/MSR/SYS by op0:op1:CRn:CRm:op2; reads low, writes high 32 bits */
-
 /* Could this TLBI (just done) change the mapping of pc's page? A page or range
    containing it, anything wider than one address space, or one address space's
    all when pc is a user address. */
@@ -545,6 +540,7 @@ static int tlbi_may_hit(HvCpu *cpu, uint32_t insn, uint64_t pc) {
 
 static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in);
 
+/* Blocks call this through hv_helper_entry. Returns 1 to leave the block. */
 uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     HvPerCpu *pcs = cpu->pc_state;
     if (pcs) __atomic_store_n(&pcs->phase, HV_PHASE_HELPER, __ATOMIC_RELAXED);
@@ -567,8 +563,8 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     info_copy.op &= 0x7f; /* bit 7 is HV_OP_LIGHT; bits 8..31 are hv_helper_thunk's refill flags */
     const HvHelperInfo *info = &info_copy;
     if (info->op < 12 && cpu->m->stats_interval) cpu->m->stats.helper[info->op]++;
-    if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))
-        reg_hist[(info->insn >> 5) & 0xffff] += info->op == HV_OP_MRS ? 1 : 1ull << 32;
+    if (cpu->m->stats_interval && cpu->m->stats_deep && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))
+        __atomic_fetch_add(&cpu->m->stats_deep->reg_hist[(info->insn >> 5) & 0xffff], info->op == HV_OP_MRS ? 1 : 1ull << 32, __ATOMIC_RELAXED);
     switch (info->op) {
     case HV_OP_MEM:
         cpu->m->stat_slow_mem++;
@@ -775,30 +771,54 @@ static void print_profile(HvMachine *m) {
     }
 }
 
-static void print_stats(HvCpu *cpu, int force) {
-    static uint64_t last_t, start_t;
+static uint64_t thread_busy_us(void) {
+    thread_basic_info_data_t ti;
+    mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+    mach_port_t self = mach_thread_self();
+    int ok = thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), self);
+    if (!ok) return UINT64_MAX;
+    return ((uint64_t)ti.user_time.seconds + ti.system_time.seconds) * 1000000 + ti.user_time.microseconds + ti.system_time.microseconds;
+}
+
+static void start_stats(HvMachine *m) {
+    m->stats_start = m->stats_last = mach_absolute_time();
+    m->stats_busy_us = thread_busy_us();
+    m->stats_prev = m->stats;
+}
+
+/* Some counters are approximate across CPUs. A lost increment must not produce a rate near UINT64_MAX. */
+static uint64_t stats_delta(uint64_t current, uint64_t previous) {
+    return current >= previous ? current - previous : 0;
+}
+
+static void print_stats(HvCpu *cpu) {
+    HvMachine *m = cpu->m;
+    uint64_t now = mach_absolute_time();
+    if (now - m->stats_last < (uint64_t)m->stats_interval * 24000000ull) return;
     /* This uses floating point, and the host FP registers hold the guest's state. */
     hv_fp_leave(cpu);
     uint64_t zero = 0;
     __asm__ volatile("msr fpcr, %0" ::"r"(zero));
-    static HvStats last;
-    HvMachine *m = cpu->m;
-    uint64_t now = mach_absolute_time();
-    if (!start_t) start_t = last_t = now;
-    if (!force && now - last_t < (uint64_t)m->stats_interval * 24000000ull) {
-        hv_fp_enter(cpu);
-        return;
-    }
-    double dt = (double)(now - last_t) / 24e6;
-    HvStats *s = &m->stats;
-#define RATE(f) ((double)(s->f - last.f) / dt)
+    uint64_t busy = thread_busy_us();
+    double dt = (double)(now - m->stats_last) / 24e6;
+    HvStats sample = m->stats;
+    const HvStats *s = &sample, *last = &m->stats_prev;
+#define DELTA(f) stats_delta(s->f, last->f)
+#define RATE(f) ((double)DELTA(f) / dt)
+    char again[80] = "";
+    if (m->stats_deep)
+        snprintf(again, sizeof again, "again: va %.0f%% va+pa %.0f%%; ", 100 * RATE(retrans_va) / (RATE(translations) + 1e-9),
+                 100 * RATE(retrans_vapa) / (RATE(translations) + 1e-9));
+    double words = RATE(words_inline) + RATE(words_ool) + RATE(words_pool);
     fprintf(stderr,
-            "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
+            "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (%s%.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
             "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f), %.0fK blocks dropped, %.0fK exits unchained), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
-            (double)(now - start_t) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last.translate_ticks) / (double)(now - last_t), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
+            (double)(now - m->stats_start) / 24e6, RATE(blocks) / 1e6, RATE(translations), again, RATE(translate_ticks) / 240000.0,
+            RATE(translated_insns) / (RATE(translations) + 1e-9), words / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
-            100.0 * (double)(s->wfi_ticks - last.wfi_ticks) / (double)(now - last_t), RATE(block_flushes), RATE(flush_smc),
+            RATE(wfi_ticks) / 240000.0, RATE(block_flushes), RATE(flush_smc),
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_extent(&m->jit) * 4 / (1 << 20), (unsigned long long)s->flush_full,
             (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
@@ -806,25 +826,16 @@ static void print_stats(HvCpu *cpu, int force) {
         double tot = 0;
         for (int k = 0; k < 6; k++) tot += RATE(why[k]);
         /* How much of the interval the CPU thread actually ran: below 100% means the host took it away. */
-        static double last_busy;
-        thread_basic_info_data_t ti;
-        mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
-        mach_port_t self = mach_thread_self();
-        if (thread_info(self, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS) {
-            double busy = ti.user_time.seconds + ti.user_time.microseconds / 1e6 + ti.system_time.seconds +
-                          ti.system_time.microseconds / 1e6;
-            fprintf(stderr, "  cpu thread ran %.0f%% of the interval\n", 100 * (busy - last_busy) / dt);
-            if (m->ncpus > 1) {
-                fprintf(stderr, "  cpus:");
-                for (int i = 0; i < m->ncpus; i++)
-                    if (m->cpus[i])
-                        fprintf(stderr, " [%d] %s el%u pc %llx", i, m->cpus[i]->off ? "off" : "on", m->cpus[i]->el,
-                                (unsigned long long)m->cpus[i]->pc);
-                fprintf(stderr, "\n");
-            }
-            last_busy = busy;
+        if (busy != UINT64_MAX && busy >= m->stats_busy_us)
+            fprintf(stderr, "  cpu thread ran %.0f%% of the interval\n", (busy - m->stats_busy_us) / (dt * 10000));
+        if (m->ncpus > 1) {
+            fprintf(stderr, "  cpus:");
+            for (int i = 0; i < m->ncpus; i++)
+                if (m->cpus[i])
+                    fprintf(stderr, " [%d] %s el%u pc %llx", i, m->cpus[i]->off ? "off" : "on", m->cpus[i]->el,
+                            (unsigned long long)m->cpus[i]->pc);
+            fprintf(stderr, "\n");
         }
-        mach_port_deallocate(mach_task_self(), self);
         fprintf(stderr, "  whole-TLB flushes/s: TLBI all here %.0f, TLBI all shared %.0f, SCTLR %.0f, TTBR1 %.0f, TCR %.0f, MAIR %.0f, range of all %.0f, requests overflowed %.0f\n",
                 RATE(flush_why[0]), RATE(flush_why[1]), RATE(flush_why[2]), RATE(flush_why[3]), RATE(flush_why[4]), RATE(flush_why[5]),
                 RATE(flush_why[6]), RATE(flush_why[7]));
@@ -838,7 +849,7 @@ static void print_stats(HvCpu *cpu, int force) {
                     RATE(flush_checked), RATE(flush_check_entries), RATE(flush_check_bad), RATE(flush_check_af));
         fprintf(stderr, "  cache drops/s: full %.0f, ASID %.0f, user VA %.0f, kernel VA %.0f, code %.0f (whole user half %.0f, filter full %.0f, big user range %.0f)\n", RATE(reset_why[0]),
                 RATE(reset_why[1]), RATE(reset_why[2]), RATE(reset_why[3]), RATE(reset_why[4]), RATE(reset_why[5]), RATE(reset_why[6]), RATE(reset_why[7]));
-        { /* block hash health: chain lengths and how much of it is stale */
+        if (m->stats_deep) { /* block hash health: chain lengths and how much of it is stale */
             uint64_t used = 0, stale = 0, maxlen = 0, sumsq = 0;
             uint32_t worst = 0;
             for (uint32_t h = 0; h < HV_BLOCK_HASH; h++) {
@@ -860,7 +871,7 @@ static void print_stats(HvCpu *cpu, int force) {
                         (unsigned long long)b->pa, b->flags, b->gen, b->ram->page_gen[b->pg]);
         }
         {
-            double tw = RATE(words_inline) + RATE(words_ool) + RATE(words_pool) + 1e-9;
+            double tw = words + 1e-9;
             fprintf(stderr, "  code words: inline %.0f%% out of line %.0f%% literals %.0f%%\n", 100 * RATE(words_inline) / tw,
                     100 * RATE(words_ool) / tw, 100 * RATE(words_pool) / tw);
         }
@@ -894,11 +905,11 @@ static void print_stats(HvCpu *cpu, int force) {
             static const char *kn[16] = {"copy", "pcrel", "branch", "branch-reg", "eret", "literal", "memory", "prefetch",
                                          "exception", "sysreg", "sys", "barrier", "wait", "pac", "undef", "?"};
             uint64_t ti = 0, tw = 0;
-            for (int k = 0; k < 16; k++) ti += s->kind_insns[k] - last.kind_insns[k], tw += s->kind_words[k] - last.kind_words[k];
+            for (int k = 0; k < 16; k++) ti += DELTA(kind_insns[k]), tw += DELTA(kind_words[k]);
             if (ti) {
                 fprintf(stderr, "  inline words per insn %.2f:", (double)tw / ti);
                 for (int k = 0; k < 16; k++) {
-                    uint64_t i = s->kind_insns[k] - last.kind_insns[k], w = s->kind_words[k] - last.kind_words[k];
+                    uint64_t i = DELTA(kind_insns[k]), w = DELTA(kind_words[k]);
                     if (i * 200 >= ti) fprintf(stderr, " %s %.0f%%x%.1f", kn[k], 100.0 * i / ti, (double)w / i);
                 }
                 fprintf(stderr, "\n");
@@ -916,7 +927,7 @@ static void print_stats(HvCpu *cpu, int force) {
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
                 RATE(ijc_light) / 1e3, RATE(xchained));
         fprintf(stderr, "  process switches: %.0f/s saved, %.0f/s restored, %.0f/s dropped by a TLBI (%.0f entries each)\n", RATE(stash_saves), RATE(stash_hits), RATE(stash_stale),
-                s->stash_hits - last.stash_hits ? (double)(s->stash_entries - last.stash_entries) / (s->stash_hits - last.stash_hits) : 0.0);
+                DELTA(stash_hits) ? (double)DELTA(stash_entries) / DELTA(stash_hits) : 0.0);
         fprintf(stderr, "  tlb misses K/s: el0 empty %.0f el0 conflict %.0f el1 empty %.0f el1 conflict %.0f\n",
                 RATE(tlb_miss_kind[0]) / 1e3, RATE(tlb_miss_kind[1]) / 1e3, RATE(tlb_miss_kind[2]) / 1e3, RATE(tlb_miss_kind[3]) / 1e3);
         fprintf(stderr, "  slow mem causes K/s: mmio %.0f code-page write %.0f page end %.0f tlb miss %.0f other %.0f entry-but-tag %.0f\n",
@@ -934,31 +945,40 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(fill_kind[0]) / 1e3, RATE(fill_kind[1]) / 1e3, RATE(fill_kind[3]) / 1e3, RATE(fill_kind[2]) / 1e3);
         fprintf(stderr, "  light fills into: empty %.0fK/s, live other salt %.0fK/s, dead salt %.0fK/s, same salt %.0fK/s\n",
                 RATE(light_kind[0]) / 1e3, RATE(light_kind[1]) / 1e3, RATE(light_kind[3]) / 1e3, RATE(light_kind[2]) / 1e3);
-        fprintf(stderr, "  misses at: RET %.0fK/s, BR/BLR %.0fK/s, B/BL %.0fK/s, conditional %.0fK/s, MSR %.0fK/s, other %.0fK/s, unknown %.0fK/s\n",
-                RATE(miss_kind[0]) / 1e3, RATE(miss_kind[1]) / 1e3, RATE(miss_kind[2]) / 1e3, RATE(miss_kind[3]) / 1e3,
-                RATE(miss_kind[4]) / 1e3, RATE(miss_kind[5]) / 1e3, RATE(miss_kind[6]) / 1e3);
-        fprintf(stderr, "  entries %.2fM/s: chain fill %.0f%%, kick %.0f%%, exception/sysreg %.0f%%, interrupt %.0f%%, cached target %.0f%%, cache miss %.0f%%\n",
-                tot / 1e6, 100 * RATE(why[0]) / tot, 100 * RATE(why[1]) / tot, 100 * RATE(why[2]) / tot,
-                100 * RATE(why[3]) / tot, 100 * RATE(why[4]) / tot, 100 * RATE(why[5]) / tot);
+        if (m->stats_deep)
+            fprintf(stderr, "  misses at: RET %.0fK/s, BR/BLR %.0fK/s, B/BL %.0fK/s, conditional %.0fK/s, MSR %.0fK/s, other %.0fK/s, unknown %.0fK/s\n",
+                    RATE(miss_kind[0]) / 1e3, RATE(miss_kind[1]) / 1e3, RATE(miss_kind[2]) / 1e3, RATE(miss_kind[3]) / 1e3,
+                    RATE(miss_kind[4]) / 1e3, RATE(miss_kind[5]) / 1e3, RATE(miss_kind[6]) / 1e3);
+        if (tot > 0)
+            fprintf(stderr, "  entries %.2fM/s: chain fill %.0f%%, kick %.0f%%, exception/sysreg %.0f%%, interrupt %.0f%%, cached target %.0f%%, cache miss %.0f%%\n",
+                    tot / 1e6, 100 * RATE(why[0]) / tot, 100 * RATE(why[1]) / tot, 100 * RATE(why[2]) / tot,
+                    100 * RATE(why[3]) / tot, 100 * RATE(why[4]) / tot, 100 * RATE(why[5]) / tot);
     }
 #undef RATE
+#undef DELTA
     if (m->prof) print_profile(m);
-    /* The five busiest system registers or SYS operations (reads + writes) this interval. */
-    for (int k = 0; k < 14; k++) {
-        uint64_t best = 0;
-        uint32_t bi = 0;
+    if (m->stats_deep) {
+        /* Take the busiest system registers in one pass. Other CPUs can still be counting. */
+        struct { uint64_t n, value; uint32_t reg; } top[14] = {0};
         for (uint32_t r = 0; r < 65536; r++) {
-            uint64_t n = (reg_hist[r] & 0xffffffff) + (reg_hist[r] >> 32);
-            if (n > best) best = n, bi = r;
+            uint64_t *entry = &m->stats_deep->reg_hist[r];
+            if (!__atomic_load_n(entry, __ATOMIC_RELAXED)) continue;
+            uint64_t value = __atomic_exchange_n(entry, 0, __ATOMIC_RELAXED);
+            uint64_t n = (uint32_t)value + (value >> 32);
+            if (n <= top[13].n) continue;
+            int i = 13;
+            for (; i && n > top[i - 1].n; i--) top[i] = top[i - 1];
+            top[i].n = n, top[i].value = value, top[i].reg = r;
         }
-        if (!best) break;
-        fprintf(stderr, "   S%u_%u_C%u_C%u_%u: %.0f reads %.0f writes/sys per s\n", bi >> 14, (bi >> 11) & 7, (bi >> 7) & 15,
-                (bi >> 3) & 15, bi & 7, (double)(reg_hist[bi] & 0xffffffff) / dt, (double)(reg_hist[bi] >> 32) / dt);
-        reg_hist[bi] = 0;
+        for (int i = 0; i < 14 && top[i].n; i++) {
+            uint32_t r = top[i].reg;
+            fprintf(stderr, "   S%u_%u_C%u_C%u_%u: %.0f reads %.0f writes/sys per s\n", r >> 14, (r >> 11) & 7, (r >> 7) & 15,
+                    (r >> 3) & 15, r & 7, (double)(uint32_t)top[i].value / dt, (double)(top[i].value >> 32) / dt);
+        }
     }
-    memset(reg_hist, 0, sizeof reg_hist);
-    last = *s;
-    last_t = now;
+    m->stats_prev = sample;
+    m->stats_last = now;
+    m->stats_busy_us = busy;
     hv_fp_enter(cpu);
 }
 
@@ -1082,6 +1102,7 @@ static void stop_the_world(HvCpu *cpu) {
 
 int hv_run(HvCpu *cpu) {
     if (cpu->pc_state) cpu->pc_state->thread = mach_thread_self();
+    if (cpu->m->stats_interval && cpu->index == 0) start_stats(cpu->m);
     hv_big_lock(cpu->m);
     cpu->fpcr &= HV_FPCR_BITS; /* it may come from a snapshot */
     hv_fp_enter(cpu);
@@ -1092,6 +1113,7 @@ int hv_run(HvCpu *cpu) {
 }
 
 int hv_run_one(HvCpu *cpu) {
+    if (cpu->m->stats_interval && cpu->index == 0 && !cpu->m->stats_start) start_stats(cpu->m);
     hv_big_lock(cpu->m);
     cpu->fpcr &= HV_FPCR_BITS; /* it may come from a snapshot */
     hv_fp_enter(cpu);
@@ -1291,7 +1313,7 @@ static int run_loop(HvCpu *cpu, int one) {
         if (m->stats_interval) m->stats.why[why]++;
         if (m->log || m->gen_checks || m->stats_interval)
             m->stats.recent[m->stats.nrecent++ & 15] = cpu->pc | cpu->el;
-        if (why == 5 && m->stats_interval) {
+        if (why == 5 && m->stats_interval && m->stats_deep) {
             int kind = 6;
             /* A plain walk: fetching could raise an abort in the guest. */
             HvWalk w;
@@ -1317,7 +1339,7 @@ static int run_loop(HvCpu *cpu, int one) {
         } else if ((++local_blocks & 255) == 0) {
             __atomic_fetch_add(&m->stats.blocks, 256, __ATOMIC_RELAXED);
         }
-        if (m->stats_interval && cpu->index == 0 && (cpu->icount & 0xffff) == 0) print_stats(cpu, 0);
+        if (m->stats_interval && cpu->index == 0 && (cpu->icount & 0xffff) == 0) print_stats(cpu);
         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= hv_jit_extent(&m->jit) || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))
             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
         hv_jit_sync_block(cpu, b);

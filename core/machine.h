@@ -129,12 +129,18 @@ typedef struct HvStats {
     struct { uint64_t from, to, spsr; uint32_t kind, el; } elchg[16]; /* debugging: last exception entries (kind = type) and ERETs (kind 9) */
     uint32_t nelchg;
     uint64_t nrecent;
-    uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
+    uint64_t translate_ticks, translated_insns; /* time spent translating and guest instructions translated */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[12];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;
+
+/* HV_STATS_DEEP=1 adds the expensive diagnostics to periodic reports. */
+typedef struct {
+    uint64_t seen_va[1 << 18], seen_vapa[1 << 18]; /* hashed translation history */
+    uint64_t reg_hist[65536]; /* MRS/MSR/SYS: reads low, writes high 32 bits */
+} HvDeepStats;
 
 #define HV_MAX_CPUS 8
 _Static_assert(HV_MAX_CPUS <= UINT16_MAX, "HvBlock.maker width");
@@ -332,6 +338,10 @@ typedef struct HvMachine {
        count (days of uptime) macOS 12 took the user as idle for that long and put itself to sleep while
        still starting up: its window server never drew. */
     uint64_t cntvoff;
+    /* Only CPU 0 samples the machine. A new run may use a different host thread. */
+    uint64_t stats_start, stats_last, stats_busy_us;
+    HvStats stats_prev;
+    HvDeepStats *stats_deep;
 } HvMachine;
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
