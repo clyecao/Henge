@@ -53,16 +53,7 @@ struct SettingsView: View {
                     LabeledContent("Code region", value: "\(JITBootstrap.jitBytes >> 20) MB, claimed once per launch")
                 }
                 .listRowBackground(Desk.card)
-                Section("Memory") {
-                    LabeledContent("Extra memory", value: Entitlements.increasedMemory ? "On" : "Off")
-                    LabeledContent("Henge's limit", value: ByteText.string(UInt64(Entitlements.memoryLimitAtLaunch)))
-                    LabeledContent("Free for Henge", value: ByteText.string(UInt64(henge_available_memory())))
-                    Text(Entitlements.increasedMemory
-                         ? "A Mac's memory is kept out of this limit once JIT is on. If iOS refuses that, it uses free storage instead."
-                         : "This install isn't signed with the increased memory limit entitlement. Reinstall Henge with a certificate that has it. Export your Mac first if the reinstall replaces the app's data.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                .listRowBackground(Desk.card)
+                MemorySection()
                 if Device.isPad {
                     Section("Mouse and Trackpad") {
                         VStack(alignment: .leading, spacing: 4) {
@@ -153,6 +144,37 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(Desk.page)
             .navigationTitle("Settings")
+        }
+    }
+}
+
+private struct MemorySection: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var memory: AppMemorySnapshot?
+
+    var body: some View {
+        Section("Memory") {
+            LabeledContent("Extra memory", value: Entitlements.increasedMemory ? "On" : "Off")
+            LabeledContent("Physical RAM", value: AppMemorySnapshot.display(ProcessInfo.processInfo.physicalMemory))
+            LabeledContent("Henge's memory limit", value: AppMemorySnapshot.display(memory?.estimatedLimit))
+            LabeledContent("Memory used", value: AppMemorySnapshot.display(memory?.used))
+            LabeledContent("Available for Henge", value: AppMemorySnapshot.display(memory?.available))
+            Text("Available for Henge shows the app's remaining allowance. Adding memory used gives the estimated limit, which can exceed physical RAM. The system may count a Mac's memory separately.")
+                .font(.footnote).foregroundStyle(.secondary)
+            if !Entitlements.increasedMemory {
+                Text("This install isn't signed with the increased memory limit entitlement. Reinstall Henge with a certificate that has it. Export your Mac first if the reinstall replaces the app's data.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .listRowBackground(Desk.card)
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                var bytes: UInt64 = 0
+                let used: UInt64? = henge_ios_memory_footprint(&bytes) ? bytes : nil
+                memory = AppMemorySnapshot(used: used, available: UInt64(henge_available_memory()))
+                try? await Task.sleep(for: .seconds(2))
+            }
         }
     }
 }

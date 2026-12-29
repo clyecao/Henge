@@ -140,6 +140,9 @@ HENGE_EXPORT const char *henge_ios_jit_self_route(void);
  */
 HENGE_EXPORT void henge_ios_jit_log_footprint(const char *tag);
 
+/* Current process footprint in bytes, using the same accounting as the JIT log. */
+HENGE_EXPORT bool henge_ios_memory_footprint(uint64_t *bytes);
+
 /*
  * Bytes this process may still allocate before jetsam kills it. Used to size the
  * guest's RAM to the device rather than to a guess.

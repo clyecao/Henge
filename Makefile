@@ -435,8 +435,12 @@ test-disk-growth: $(B)/test_disk_growth
 $(B)/test_guest_memory: ios/Henge/GuestMemoryBudget.swift tests/test_guest_memory.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
-test-guest-memory: $(B)/test_guest_memory
+$(B)/test_app_memory: ios/Henge/AppMemorySnapshot.swift tests/test_app_memory.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+test-guest-memory: $(B)/test_guest_memory $(B)/test_app_memory
 	$(B)/test_guest_memory
+	$(B)/test_app_memory
 
 test-install-disk-size:
 	python3 tests/check_install_disk_size.py

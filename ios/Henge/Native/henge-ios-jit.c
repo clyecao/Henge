@@ -195,12 +195,25 @@ void henge_ios_jit_install_trap_handler(void)
  * device's cap, and a silent kill with no crash log is otherwise very hard to
  * tell apart from any other sudden death.
  */
+static bool read_vm_info(task_vm_info_data_t *info)
+{
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)info, &count) == KERN_SUCCESS &&
+           count >= TASK_VM_INFO_REV1_COUNT;
+}
+
+bool henge_ios_memory_footprint(uint64_t *bytes)
+{
+    task_vm_info_data_t info;
+    if (!bytes || !read_vm_info(&info)) return false;
+    *bytes = info.phys_footprint;
+    return true;
+}
+
 void henge_ios_jit_log_footprint(const char *tag)
 {
     task_vm_info_data_t info;
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count)
-        != KERN_SUCCESS) {
+    if (!read_vm_info(&info)) {
         HENGE_LOG("footprint[%s]: task_info failed", tag ? tag : "");
         return;
     }
@@ -1016,6 +1029,7 @@ bool henge_ios_jit_is_available(void) { return false; }
 bool henge_ios_jit_mapjit_works(void) { return false; }
 const char *henge_ios_jit_self_route(void) { return 0; }
 void henge_ios_jit_log_footprint(const char *tag) { (void)tag; }
+bool henge_ios_memory_footprint(uint64_t *bytes) { (void)bytes; return false; }
 size_t henge_ios_available_memory(void) { return 0; }
 
 #endif
