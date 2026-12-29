@@ -31,6 +31,7 @@ static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size)
     (void)off, (void)size;
     HvVmapple *b = opaque;
     b->panic_events = v;
+    b->panic_summary[0] = 0;
     fprintf(stderr, "hengevm: guest reported a panic (pvpanic event %llx)\n", (unsigned long long)v);
     /* The panic text, wherever the kernel formatted it (pram is not always
        where the log ends up, e.g. in the restore OS). */
@@ -41,6 +42,10 @@ static void pvpanic_write(void *opaque, uint64_t off, uint64_t v, unsigned size)
         size_t n = 0;
         while (p + n < end && n < 3000 && (p[n] == '\n' || p[n] == '\t' || (p[n] >= 32 && p[n] < 127))) n++;
         if (n > 80) {
+            size_t first = 0;
+            while (first < n && first + 1 < sizeof b->panic_summary && p[first] != '\n') first++;
+            memcpy(b->panic_summary, p, first);
+            b->panic_summary[first] = 0;
             /* The log goes on past NULs (backtrace, kexts): print what reads as text. */
             char out[6001];
             size_t k = 0;

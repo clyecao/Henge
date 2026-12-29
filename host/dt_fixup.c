@@ -207,6 +207,7 @@ static const char *board_for_model(const char *model, char *board_up, size_t up_
     else if (model && !strcmp(model, "Mac13,1")) board = "J375cAP";
     else if (model && !strcmp(model, "Macmini9,1")) board = "J274AP";
     else if (model && !strcmp(model, "iMac21,1")) board = "J456AP";
+    if (id_active && identity.board_id[0]) board = identity.board_id;
     if (board_up && up_sz) {
         size_t i = 0;
         for (; board[i] && i + 1 < up_sz; i++)
@@ -259,7 +260,7 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed, in
         if (size > avail - off) return 0;
         uint32_t taken = size;
         if (apply && memchr(name, 0, 32)) {
-            char board_up[16], board_lo[16];
+            char board_up[17], board_lo[17];
             board_for_model(want_model, board_up, sizeof board_up, board_lo, sizeof board_lo);
             /* target-type and /chosen product-type properties hold the model identifier
                macOS 27's System Information and auth daemons read ("Model Identifier"). */
@@ -428,7 +429,7 @@ int hv_dt_fixup_walk(uint8_t *b, const HvDtbHeader *h) {
     const uint8_t *strings = b + h->off_strings, *stop = b + h->off_struct + h->size_struct;
     const uint8_t *p = b + h->off_struct;
     int depth = 0, in_product = 0, changed = 0;
-    char board_up[16], board_lo[16];
+    char board_up[17], board_lo[17];
     board_for_model(want_model, board_up, sizeof board_up, board_lo, sizeof board_lo);
     while (p + 4 <= stop) {
         uint32_t tok = be32(p);

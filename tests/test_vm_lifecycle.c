@@ -205,6 +205,7 @@ int main(void) {
         check("terminal state is published after cleanup", henge_vm_state() == 2);
         if (henge_vm_state() != 2) exit(1);
         check("power outcome preserved", henge_vm_exit_outcome() == outcome);
+        check("clean exits are not panics", !henge_vm_exit_panic(NULL, 0));
         check("start is available again", henge_vm_can_start());
         check("new generation", henge_vm_generation() == (uint64_t)i + 1);
         check("RAM released", hv_vm_board()->ram == NULL);
@@ -236,6 +237,50 @@ int main(void) {
         for (int n = 0; n < 1000 && threads() > initial_threads; n++) usleep(1000);
         check("no device-tree scan thread outlives the machine", threads() == initial_threads);
         henge_vm_set_identity(NULL, NULL, NULL);
+    }
+    /* Boot the same disk in each mode. Inspect the config the firmware actually reads. */
+    for (int mode = 0; mode < 3; mode++) {
+        const uint8_t custom_mac[] = {2, 17, 34, 51, 68, 85};
+        const uint8_t native_mac[] = {2, 0x48, 0x56, 0x4d, 0, 1};
+        if (mode == 0)
+            henge_vm_set_hardware_identity("Apple M1 Max", "Mac Studio", "Mac13,1", "J375cAP",
+                                           "C02ABC1234", "02:11:22:33:44:55", NULL);
+        else if (mode == 1) henge_vm_set_native_identity();
+        else henge_vm_set_identity(NULL, NULL, NULL);
+        if (henge_vm_boot(rom, disk, aux, 42, 0, 64, 2, error, sizeof error)) {
+            fprintf(stderr, "hardware boot: %s\n", error);
+            return 1;
+        }
+        const uint8_t *cfg = hv_vm_board()->cfg;
+        check("ECID unchanged", *(const uint64_t *)(cfg + 0x18) == 42);
+        if (mode == 0) {
+            check("custom serial and model", !strcmp((const char *)cfg + 0x500, "C02ABC1234") &&
+                  !strcmp((const char *)cfg + 0x540, "Mac13,1"));
+            check("custom chip and MAC", !strcmp((const char *)cfg + 0x584, "Apple M1 Max") &&
+                  !memcmp(cfg + 0x40, custom_mac, 6));
+        } else if (mode == 1) {
+            check("native serial and model", !strcmp((const char *)cfg + 0x500, "1234") &&
+                  !strcmp((const char *)cfg + 0x540, "VM0001") && !cfg[0x560]);
+            check("native chip and MAC", !strcmp((const char *)cfg + 0x584, "Apple M1 (Virtual)") &&
+                  !memcmp(cfg + 0x40, native_mac, 6));
+        } else {
+            check("automatic profile restored", cfg[0x560] && memcmp(cfg + 0x40, native_mac, 6) &&
+                  memcmp(cfg + 0x40, custom_mac, 6));
+        }
+        henge_vm_stop();
+        for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
+        if (henge_vm_state() != 2) return 1;
+    }
+    {
+        /* mov x1, #0x20070000; mov w2, #2; strh w2, [x1]; PSCI SYSTEM_RESET */
+        uint32_t code[] = {0xd2a400e1, 0x52800042, 0x79000022, 0xd2800120, 0xf2b08000, 0xd4000002};
+        for (int panic = 1; panic >= 0; panic--) {
+            write_file(rom, code + (panic ? 0 : 3), panic ? sizeof code : 3 * sizeof *code);
+            if (henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error)) return 1;
+            for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
+            check("guest reset", henge_vm_exit_outcome() == HENGE_VM_OUTCOME_RESTART);
+            check("pvpanic survives teardown for just one boot", henge_vm_exit_panic(NULL, 0) == panic);
+        }
     }
     /* Instant resume: a counter in RAM goes on from where it was saved, in this machine and in a new one. */
     {

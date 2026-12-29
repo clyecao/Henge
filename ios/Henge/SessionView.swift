@@ -12,6 +12,8 @@ struct SessionView: View {
     @State private var error: String?
     @State private var state: Int32 = 0
     @State private var bootAttempt = 0
+    @State private var restartGuard = GuestRestartGuard()
+    @State private var panicExcerpt = ""
     @State private var cpusOn: Int32 = 0
     @State private var userCode = false
     @State private var blocksPerSecond: Double = 0
@@ -130,7 +132,11 @@ struct SessionView: View {
                 }
                 if state == 2 {
                     StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
-                                   start: { bootAttempt += 1 }, close: close)
+                                   restartBlocked: restartGuard.blocked, panicExcerpt: panicExcerpt,
+                                   start: {
+                                       restartGuard = GuestRestartGuard()
+                                       bootAttempt += 1
+                                   }, close: close)
                         .frame(width: min(layout.touch.width - 32, 360))
                         .position(x: layout.touch.midX, y: layout.fillsPhone ? layout.touch.midY : layout.pad.midY)
                 }
@@ -575,8 +581,28 @@ struct SessionView: View {
         }
     }
 
+    private func configureHardware() {
+        let mode = mac.effectiveHardwareMode
+        HengeLog.log("session", "Hardware mode \(mode.rawValue)")
+        henge_vm_set_account_compat(mode == .native ? 0 : AccountCompatibility.engineFlag)
+        switch mode {
+        case .native:
+            henge_vm_set_native_identity()
+        case .automatic:
+            henge_vm_set_identity(nil, nil, nil)
+        case .host:
+            let modelID = mac.reportHostModelID == true ? Device.snappedModelIdentifier(forOS: mac.osName) : nil
+            henge_vm_set_identity(Device.chipName, Device.marketingName, modelID)
+        case .custom:
+            henge_vm_set_hardware_identity(mac.resolvedChipName, mac.resolvedProductName, mac.resolvedModelID,
+                                           mac.resolvedBoardID, mac.resolvedSerial, mac.resolvedMacAddress,
+                                           mac.resolvedMLB)
+        }
+    }
+
     private func run() async {
         error = nil
+        panicExcerpt = ""
         state = 0
         userCode = false
         cpusOn = 0
@@ -617,20 +643,7 @@ struct SessionView: View {
             henge_vm_set_display_mm(0, 0)
         }
         HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
-        henge_vm_set_account_compat(AccountCompatibility.engineFlag)
-        if mac.reportHostIdentity != true {
-            henge_vm_set_hardware_identity(mac.resolvedChipName, mac.resolvedProductName, mac.resolvedModelID,
-                                           mac.resolvedBoardID, mac.resolvedSerial, mac.resolvedMacAddress,
-                                           mac.resolvedMLB)
-        }
-        if mac.reportHostIdentity == true {
-            let modelID = Device.snappedModelIdentifier(forOS: mac.osName)
-            henge_vm_set_identity(Device.chipName, Device.marketingName,
-                                  mac.reportHostModelID == true ? modelID : nil)
-            HengeLog.log("session", "About This Mac reports \(Device.marketingName) (model \(modelID))")
-        } else {
-            henge_vm_set_identity(nil, nil, nil)
-        }
+        configureHardware()
         var rc: Int32 = -1
         if InstantResume.enabled, let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
             HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(at))) s ago")
@@ -697,8 +710,15 @@ struct SessionView: View {
                 HardwareMouse.shared.stop()
                 UIApplication.shared.isIdleTimerDisabled = false
                 HengeLog.log("session", "showing stopped Mac: \(String(cString: henge_vm_exit_reason()))")
+                var summary = [CChar](repeating: 0, count: 256)
+                let panicked = henge_vm_exit_panic(&summary, summary.count) != 0
+                panicExcerpt = String(cString: summary)
                 if henge_vm_exit_outcome() == Int32(HENGE_VM_OUTCOME_RESTART.rawValue) && henge_vm_can_start() != 0 {
-                    bootAttempt += 1
+                    if restartGuard.shouldRestart(afterPanic: panicked, at: now) {
+                        bootAttempt += 1
+                    } else {
+                        HengeLog.log("session", "Automatic restart paused after three guest panics in 60 seconds")
+                    }
                 }
                 break
             }

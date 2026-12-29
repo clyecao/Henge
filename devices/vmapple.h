@@ -74,6 +74,7 @@ typedef struct HvVmapple {
     uint64_t ram_size;
     int ram_fd;              /* the file under guest RAM, kept open for the balloon's holes, or -1 */
     uint64_t panic_events;   /* last pvpanic event the guest reported */
+    char panic_summary[256]; /* first line, if found, copied before teardown */
     void *ctrr, *sealed;
     pthread_t prefault_thread;
     int prefault_started;

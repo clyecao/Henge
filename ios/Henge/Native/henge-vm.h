@@ -50,6 +50,8 @@ int henge_vm_can_start(void);
 int henge_vm_prepare_memory(char *err, size_t errlen);
 /* Human-readable terminal reason, once state is 2. */
 const char *henge_vm_exit_reason(void);
+/* A guest can report a panic and then request a normal reset. The excerpt is optional. */
+int henge_vm_exit_panic(char *message, size_t size);
 /* Terminal outcome after state == 2. Generic HALT alone does not prove a
    guest shutdown (it also covers reset, host stop and guest panic). */
 enum HengeVmOutcome {
@@ -82,7 +84,9 @@ long henge_share_agent_seen(void);
 /* The size macOS is told its screen is. Before henge_vm_boot. */
 void henge_vm_set_display(uint32_t width, uint32_t height);
 void henge_vm_display_size(uint32_t *width, uint32_t *height);
-/* What the guest's About This Mac says, for the next boot (NULL leaves the vmapple
+/* Original VMApple config, with no device-tree or account overrides. */
+void henge_vm_set_native_identity(void);
+/* What the guest's About This Mac says, for the next boot (NULL uses the automatic
    identity): the chip's name, the product name, and — experimental — the model
    identifier (hw.model). The chip goes through the config region; the other two
    are fixed up in the guest's device tree while iBoot runs (host/dt_fixup.c). */

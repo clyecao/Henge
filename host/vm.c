@@ -283,22 +283,33 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
-    uint8_t mac[6];
-    if (c->has_mac_en0) memcpy(mac, c->mac_en0, 6);
-    else hv_platform_mac_from_ecid(c->ecid, mac);
-    HvPlatformId id;
-    hv_platform_from_ecid(&id, c->ecid, mac, c->serial);
-    if (c->model && *c->model) hv_platform_model(&id, c->model);
-    if (c->product_name && *c->product_name)
-        snprintf(id.product_name, sizeof id.product_name, "%s", c->product_name);
-    if (c->soc_name && *c->soc_name)
-        snprintf(id.soc_name, sizeof id.soc_name, "%s", c->soc_name);
-    if (c->mlb && hv_platform_mlb_valid(c->mlb) && strncmp(c->mlb, id.serial, 5) == 0)
-        snprintf(id.mlb, sizeof id.mlb, "%s", c->mlb);
-    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
-                       .serial = id.serial, .model = id.model, .mlb = id.mlb, .soc_name = id.soc_name};
+    uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id = {0};
+    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed};
+    if (c->native_hardware) {
+        /* The original VMApple profile. Leave model and SoC at cfg.c's firmware defaults. */
+        cfg.serial = "1234";
+        fprintf(stderr, "hengevm: native virtual hardware, firmware device tree unchanged\n");
+    } else {
+        if (c->has_mac_en0) memcpy(mac, c->mac_en0, 6);
+        else hv_platform_mac_from_ecid(c->ecid, mac);
+        hv_platform_from_ecid(&id, c->ecid, mac, c->serial);
+        if (c->model && *c->model) hv_platform_model(&id, c->model);
+        if (c->board_id && *c->board_id)
+            snprintf(id.board_id, sizeof id.board_id, "%s", c->board_id);
+        if (c->product_name && *c->product_name)
+            snprintf(id.product_name, sizeof id.product_name, "%s", c->product_name);
+        if (c->soc_name && *c->soc_name)
+            snprintf(id.soc_name, sizeof id.soc_name, "%s", c->soc_name);
+        if (c->mlb && hv_platform_mlb_valid(c->mlb) && strncmp(c->mlb, id.serial, 5) == 0)
+            snprintf(id.mlb, sizeof id.mlb, "%s", c->mlb);
+        cfg.serial = id.serial;
+        cfg.model = c->model && *c->model ? c->model : id.model;
+        cfg.mlb = id.mlb;
+        cfg.soc_name = id.soc_name;
+    }
     memcpy(cfg.mac_en0, mac, 6);
-    if (c->has_mac_en0) {
+    if (!c->native_hardware && c->has_mac_en0) {
         memcpy(cfg.mac_en1, mac, 6);
         cfg.mac_en1[5] = (uint8_t)(mac[5] + 1);
         memcpy(cfg.mac_wifi0, mac, 6);
@@ -322,11 +333,10 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     }
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     hv_vmapple_reset_cpu(&board);
-    int account_compat = c->account_compat && !c->installer;
-    if (getenv("HV_ACCOUNT_COMPAT")) account_compat = !c->installer; /* bring-up and tests */
-    if (account_compat) hv_legacy_vmm_configure(&m);
-    hv_dt_fixup_set_identity(c->installer ? NULL : &id);
-    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM,
+    int use_identity = !c->installer && !c->native_hardware;
+    if (use_identity && (c->account_compat || getenv("HV_ACCOUNT_COMPAT"))) hv_legacy_vmm_configure(&m);
+    hv_dt_fixup_set_identity(use_identity ? &id : NULL);
+    dt_fixup_on = use_identity && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM,
                                                      c->product_name && *c->product_name ? c->product_name : id.product_name,
                                                      c->model_id && *c->model_id ? c->model_id : id.model);
     if (dt_fixup_on) hv_dt_fixup_run();

@@ -21,9 +21,8 @@
    properties while iBoot runs (host/dt_fixup.c), which is how the firmware hands them to the
    kernel. Nothing on disk changes. */
 typedef struct HvPlatformId {
-    /* IOPlatformSerialNumber: ten characters in the 2021-and-later shape -- three for the plant,
-       then seven -- from Apple's alphabet (no I, no O). */
-    char serial[13];
+    /* Generated serials have ten characters. The custom editor allows up to twenty. */
+    char serial[21];
     /* The board serial (MLB): seventeen characters from the same alphabet, following the serial
        (same plant and next two characters) with a check character a recovery server validates. */
     char mlb[18];
@@ -39,11 +38,12 @@ typedef struct HvPlatformId {
     char model_number[12];
     /* The model identifier, in the firmware's thirteen-character slot: "iMac21,1", "Mac13,1",
        "Macmini9,1", "Mac17,13". */
-    char model[13];
+    char model[14];
+    char board_id[17]; /* optional override from the hardware picker */
     /* The product's name, in the firmware's twenty-three-character product-name slot. */
     char product_name[24];
     /* The chip, as the guest's config region carries it ("Apple M1", "Apple M1 Max"). */
-    char soc_name[16];
+    char soc_name[32];
 } HvPlatformId;
 
 /* The NIC address this Mac reports: one of Apple's OUIs and three bytes from the ECID. The

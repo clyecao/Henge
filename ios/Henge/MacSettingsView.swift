@@ -64,120 +64,26 @@ struct MacSettingsView: View {
                 .padding(.vertical, 10)
                 .deskCard()
 
-                DeskHeading("About This Mac")
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle(isOn: Binding(get: { mac.reportHostIdentity ?? false }, set: {
-                        mac.reportHostIdentity = $0
-                        if !$0 { mac.reportHostModelID = false }
-                        save()
-                    })) {
-                        Text("Report this \(Device.name)").font(.system(size: 16))
-                    }
-                    Text("The Mac says it is \(Device.marketingName)\(Device.chipName.map { " with the \($0) chip" } ?? ""). Changes apply the next time this Mac starts.")
-                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    if mac.reportHostIdentity == true {
-                        Toggle(isOn: Binding(get: { mac.reportHostModelID ?? false }, set: { mac.reportHostModelID = $0; save() })) {
-                            Text("Also report a model identifier").font(.system(size: 16))
+                hardwareSettings
+                if mac.effectiveHardwareMode != .native {
+                    DeskHeading("Apple Account")
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle(isOn: Binding(get: { AccountCompatibility.isAccepted }, set: { wantsAccount in
+                            if wantsAccount { askingAboutAccount = true } else { AccountCompatibility.isAccepted = false }
+                        })) {
+                            Text("Sign in to iCloud inside this Mac").font(.system(size: 16))
                         }
-                        Text("Reports \(Device.snappedModelIdentifier(forOS: mac.osName)) so this Mac shows a matching icon; the name stays \(Device.marketingName). Snaps to the newest \(Device.name) this macOS recognises. Experimental: macOS keys some hardware decisions off the model.")
+                        Text(AccountCompatibility.isAccepted
+                             ? "On. Apple's account services see this Mac as a real Mac. May breach Apple's terms and put the account at risk."
+                             : "Off. iCloud, the App Store and Family Sharing will not sign in from inside this Mac.")
                             .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    }
-                }
-                .padding(17)
-                .deskCard()
-
-                DeskHeading("Mac Hardware Identity")
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        ForEach(MacHardwareIdentity.presets) { preset in
-                            let selected = mac.resolvedModelID == preset.modelID && mac.resolvedProductName == preset.productName
-                            Button(preset.title) {
-                                mac.hardwareProductName = preset.productName
-                                mac.hardwareModelID = preset.modelID
-                                mac.hardwareBoardID = preset.boardID
-                                mac.hardwareChipName = preset.chipName
-                                mac.hardwareMLB = MacHardwareIdentity.generateMLB(serial: mac.resolvedSerial, boardID: preset.boardID)
-                                save()
-                            }
-                            .font(.system(size: 13, weight: .semibold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(selected ? Desk.accent : Desk.raised.opacity(0.6), in: Capsule())
-                            .foregroundStyle(selected ? Color.white : Desk.text)
+                        if AccountCompatibility.isAccepted {
+                            Text("Changes apply the next time this Mac starts.").font(.system(size: 13)).foregroundStyle(Desk.dim)
                         }
                     }
-
-                    identityField(title: "Model Name", text: Binding(
-                        get: { mac.hardwareProductName ?? MacHardwareIdentity.defaultProductName },
-                        set: { mac.hardwareProductName = String($0.prefix(23)); save() }), monospaced: false)
-
-                    HStack(spacing: 10) {
-                        identityField(title: "Model ID", text: Binding(
-                            get: { mac.hardwareModelID ?? MacHardwareIdentity.defaultModelID },
-                            set: { mac.hardwareModelID = String($0.prefix(13)); save() }), monospaced: true)
-                        identityField(title: "Board ID", text: Binding(
-                            get: { mac.hardwareBoardID ?? MacHardwareIdentity.defaultBoardID },
-                            set: { mac.hardwareBoardID = String($0.prefix(16)); save() }), monospaced: true)
-                    }
-
-                    identityField(title: "Processor / Chip", text: Binding(
-                        get: { mac.hardwareChipName ?? MacHardwareIdentity.defaultChipName },
-                        set: { mac.hardwareChipName = String($0.prefix(31)); save() }), monospaced: false)
-
-                    identityField(title: "Serial Number", text: Binding(
-                        get: { mac.hardwareSerial ?? mac.resolvedSerial },
-                        set: { mac.hardwareSerial = String($0.uppercased().prefix(20)); save() }), monospaced: true)
-
-                    identityField(title: "Board Serial (MLB)", text: Binding(
-                        get: { mac.hardwareMLB ?? mac.resolvedMLB },
-                        set: { mac.hardwareMLB = String($0.uppercased().prefix(24)); save() }), monospaced: true)
-
-                    identityField(title: "Ethernet MAC (en0)", text: Binding(
-                        get: { mac.hardwareMacAddress ?? mac.resolvedMacAddress },
-                        set: { mac.hardwareMacAddress = String($0.uppercased().prefix(17)); save() }), monospaced: true)
-
-                    HStack {
-                        Text("ECID (Boot Signature)").font(.system(size: 13)).foregroundStyle(Desk.dim)
-                        Spacer()
-                        Text(mac.formattedECID).font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(Desk.text).textSelection(.enabled)
-                    }
-                    .padding(.top, 2)
-
-                    divider.padding(.vertical, 2)
-
-                    Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        mac.regenerateHardwareIdentity(resetECID: false)
-                        save()
-                    } label: {
-                        Label("Regenerate Serial, MLB & MAC", systemImage: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
-                    }
-
-                    Text("A Mac reports these instead of \"Apple Virtual Machine 1\", and Apple's servers read them as one machine. The ECID is left alone: it is the one the disk was installed under. Changes apply the next time this Mac starts.")
-                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    .padding(17)
+                    .deskCard()
                 }
-                .padding(17)
-                .deskCard()
-
-                DeskHeading("Apple Account")
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle(isOn: Binding(get: { AccountCompatibility.isAccepted }, set: { wantsAccount in
-                        if wantsAccount { askingAboutAccount = true } else { AccountCompatibility.isAccepted = false }
-                    })) {
-                        Text("Sign in to iCloud inside this Mac").font(.system(size: 16))
-                    }
-                    Text(AccountCompatibility.isAccepted
-                         ? "On. Apple's account services see this Mac as a real Mac. May breach Apple's terms and put the account at risk."
-                         : "Off. iCloud, the App Store and Family Sharing will not sign in from inside this Mac.")
-                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    if AccountCompatibility.isAccepted {
-                        Text("Changes apply the next time this Mac starts.").font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    }
-                }
-                .padding(17)
-                .deskCard()
 
                 if Device.fittingScreen.height != 1080 {
                     DeskHeading("Screen")
@@ -309,6 +215,122 @@ struct MacSettingsView: View {
         } message: {
             Text("Its disk is removed from this \(Device.name).")
         }
+    }
+
+    @ViewBuilder private var hardwareSettings: some View {
+        DeskHeading("Mac Hardware Identity")
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Mode", selection: Binding(get: { mac.effectiveHardwareMode }, set: { mode in
+                mac.selectHardwareMode(mode)
+                save()
+            })) {
+                Text("Native virtual hardware").tag(MacHardwareMode.native)
+                Text("Automatic").tag(MacHardwareMode.automatic)
+                Text("Report this \(Device.name)").tag(MacHardwareMode.host)
+                Text("Custom").tag(MacHardwareMode.custom)
+            }
+            .pickerStyle(.menu)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                switch mac.effectiveHardwareMode {
+                case .native:
+                    Text("Uses the original VirtualMac2,1 hardware and leaves the firmware device tree unchanged. Recommended for macOS Sequoia or repeated startup failures. Apple Account compatibility is off in this mode.")
+                case .automatic:
+                    Text("Henge chooses a Mac profile from this virtual machine’s ECID.")
+                case .host:
+                    Text("Reports \(Device.marketingName) and its chip to macOS.")
+                case .custom:
+                    Text("Use the hardware details below. Switching modes keeps your custom values.")
+                }
+                Text("Changes apply at the next cold start. The disk and ECID stay the same.")
+            }
+            .font(.system(size: 13)).foregroundStyle(Desk.dim)
+            if mac.effectiveHardwareMode == .host {
+                Toggle("Also report a model identifier", isOn: Binding(
+                    get: { mac.reportHostModelID ?? false },
+                    set: { mac.reportHostModelID = $0; save() }))
+                Text("Reports \(Device.snappedModelIdentifier(forOS: mac.osName)). This may affect how macOS detects hardware.")
+                    .font(.system(size: 13)).foregroundStyle(Desk.dim)
+            }
+        }
+        .padding(17)
+        .deskCard()
+        if mac.effectiveHardwareMode == .custom { customHardware }
+    }
+
+    private var customHardware: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(MacHardwareIdentity.presets) { preset in
+                        let selected = mac.resolvedModelID == preset.modelID && mac.resolvedProductName == preset.productName
+                        Button(preset.title) {
+                            mac.hardwareProductName = preset.productName
+                            mac.hardwareModelID = preset.modelID
+                            mac.hardwareBoardID = preset.boardID
+                            mac.hardwareChipName = preset.chipName
+                            mac.hardwareMLB = MacHardwareIdentity.generateMLB(serial: mac.resolvedSerial, boardID: preset.boardID)
+                            save()
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(selected ? Desk.accent : Desk.raised.opacity(0.6), in: Capsule())
+                        .foregroundStyle(selected ? Color.white : Desk.text)
+                    }
+                }
+            }
+
+            identityField(title: "Model Name", text: Binding(
+                get: { mac.hardwareProductName ?? MacHardwareIdentity.defaultProductName },
+                set: { mac.hardwareProductName = String($0.prefix(23)); save() }), monospaced: false)
+
+            HStack(spacing: 10) {
+                identityField(title: "Model ID", text: Binding(
+                    get: { mac.hardwareModelID ?? MacHardwareIdentity.defaultModelID },
+                    set: { mac.hardwareModelID = String($0.prefix(13)); save() }), monospaced: true)
+                identityField(title: "Board ID", text: Binding(
+                    get: { mac.hardwareBoardID ?? MacHardwareIdentity.defaultBoardID },
+                    set: { mac.hardwareBoardID = String($0.prefix(16)); save() }), monospaced: true)
+            }
+
+            identityField(title: "Processor / Chip", text: Binding(
+                get: { mac.hardwareChipName ?? MacHardwareIdentity.defaultChipName },
+                set: { mac.hardwareChipName = String($0.prefix(31)); save() }), monospaced: false)
+
+            identityField(title: "Serial Number", text: Binding(
+                get: { mac.hardwareSerial ?? mac.resolvedSerial },
+                set: { mac.hardwareSerial = String($0.uppercased().prefix(20)); save() }), monospaced: true)
+
+            identityField(title: "Board Serial (MLB)", text: Binding(
+                get: { mac.hardwareMLB ?? mac.resolvedMLB },
+                set: { mac.hardwareMLB = String($0.uppercased().prefix(24)); save() }), monospaced: true)
+
+            identityField(title: "Ethernet MAC (en0)", text: Binding(
+                get: { mac.hardwareMacAddress ?? mac.resolvedMacAddress },
+                set: { mac.hardwareMacAddress = String($0.uppercased().prefix(17)); save() }), monospaced: true)
+
+            HStack {
+                Text("ECID (Boot Signature)").font(.system(size: 13)).foregroundStyle(Desk.dim)
+                Spacer()
+                Text(mac.formattedECID).font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(Desk.text).textSelection(.enabled)
+            }
+            .padding(.top, 2)
+
+            divider.padding(.vertical, 2)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                mac.regenerateHardwareIdentity(resetECID: false)
+                save()
+            } label: {
+                Label("Regenerate Serial, MLB & MAC", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
+            }
+        }
+        .padding(17)
+        .deskCard()
     }
 
     private var manage: some View {

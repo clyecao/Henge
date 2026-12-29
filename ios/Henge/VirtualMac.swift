@@ -118,6 +118,10 @@ enum MacHardwareIdentity {
     }
 }
 
+enum MacHardwareMode: String, Codable {
+    case native, automatic, host, custom
+}
+
 /// A Mac made on the Mac (HengeVM or Henge) and brought over: its boot ROM,
 /// disk and auxiliary storage, and the identity it was installed with.
 ///
@@ -140,8 +144,8 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var screenHeight: Int?
     /// m4 fork: the iPad's own panel at Retina density. On by default on iPad, for Macs that never chose.
     var retina: Bool?
-    /// About This Mac reports the device Henge runs on (its name and chip) instead of the
-    /// virtual Mac. nil/false: the vmapple identity. Applied at the next boot.
+    var hardwareMode: MacHardwareMode?
+    /// Preserve the previous host-reporting preference when opening an older library.
     var reportHostIdentity: Bool?
     /// With reportHostIdentity: also report the device's model identifier (hw.model).
     /// Experimental — it may bring the device's icon, and may confuse macOS.
@@ -154,6 +158,35 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var hardwareSerial: String?
     var hardwareMLB: String?
     var hardwareMacAddress: String?
+
+    var effectiveHardwareMode: MacHardwareMode {
+        if let hardwareMode { return hardwareMode }
+        if reportHostIdentity == true { return .host }
+        let fields = [hardwareProductName, hardwareModelID, hardwareBoardID, hardwareChipName,
+                      hardwareSerial, hardwareMLB, hardwareMacAddress]
+        if fields.contains(where: { $0?.isEmpty == false }) { return .custom }
+        // Keep newer guests on their existing ECID profile. Older and unidentified
+        // imports start with the original VMApple firmware identity.
+        let major = osName?.split(whereSeparator: { !$0.isNumber }).first.flatMap { Int($0) }
+        return (major ?? 0) >= 26 ? .automatic : .native
+    }
+
+    mutating func selectHardwareMode(_ mode: MacHardwareMode) {
+        hardwareMode = mode
+        reportHostIdentity = mode == .host
+        if mode == .custom { ensureHardwareIdentity() }
+    }
+
+    /// A suspended guest must not retain the previous mode's firmware configuration.
+    var hardwareResumeKey: String {
+        switch effectiveHardwareMode {
+        case .native, .automatic: return effectiveHardwareMode.rawValue
+        case .host: return "host-\(reportHostModelID == true)"
+        case .custom:
+            return ["custom", resolvedProductName, resolvedModelID, resolvedBoardID, resolvedChipName,
+                    resolvedSerial, resolvedMLB, resolvedMacAddress].map { "\($0.utf8.count)-\($0)" }.joined()
+        }
+    }
 
     var isRetina: Bool { Device.isPad && (retina ?? false) }
     var screen: (width: Int, height: Int) { isRetina ? Device.retinaScreen : (screenWidth ?? 1920, screenHeight ?? 1080) }
@@ -194,22 +227,19 @@ struct VirtualMac: Identifiable, Codable, Hashable {
         return MacHardwareIdentity.defaultChipName
     }
 
-    /// The serial the engine is given. Empty until `ensureHardwareIdentity` makes one, so a Mac
-    /// installed before this existed keeps the identity the engine derived from its ECID.
+    /// Reading a field must never generate a new value on a redraw or restart.
     var resolvedSerial: String {
         let trimmed = hardwareSerial?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
-        return trimmed.isEmpty ? MacHardwareIdentity.generateSerial() : String(trimmed.prefix(20))
+        return String(trimmed.prefix(20))
     }
 
     var resolvedMLB: String {
         let trimmed = hardwareMLB?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
-        return MacHardwareIdentity.isValidMLB(trimmed, serial: resolvedSerial)
-            ? trimmed
-            : MacHardwareIdentity.generateMLB(serial: resolvedSerial, boardID: resolvedBoardID)
+        return MacHardwareIdentity.isValidMLB(trimmed, serial: resolvedSerial) ? trimmed : ""
     }
 
     var resolvedMacAddress: String {
-        MacHardwareIdentity.normalizeMacAddress(hardwareMacAddress) ?? MacHardwareIdentity.generateMacAddress()
+        MacHardwareIdentity.normalizeMacAddress(hardwareMacAddress) ?? ""
     }
 
     var formattedECID: String { String(format: "0x%016llX", ecid) }
@@ -242,11 +272,11 @@ struct VirtualMac: Identifiable, Codable, Hashable {
             hardwareSerial = MacHardwareIdentity.generateSerial()
             changed = true
         }
-        if !MacHardwareIdentity.isValidMLB(hardwareMLB ?? "", serial: resolvedSerial) {
+        if hardwareMLB?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
             hardwareMLB = MacHardwareIdentity.generateMLB(serial: resolvedSerial, boardID: resolvedBoardID)
             changed = true
         }
-        if MacHardwareIdentity.normalizeMacAddress(hardwareMacAddress) == nil {
+        if hardwareMacAddress?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
             hardwareMacAddress = MacHardwareIdentity.generateMacAddress()
             changed = true
         }

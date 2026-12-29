@@ -335,6 +335,20 @@ static void test_identity_props(void) {
     CHECK(memmem(adt, apos, "C02XXXXXXXXX", 12));     /* the stock serial stays */
     CHECK(memmem(adt, apos, "Z0000000000", 11));      /* and the stock model number */
     CHECK(!memmem(adt, apos, id.serial, strlen(id.serial)));
+
+    /* A user-specified board takes precedence over the model's default board. */
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(2);
+    a_u32(0);
+    a_prop("target-sub-type", "VMA2MACOSAP", 12);
+    a_prop("tatp", "vma2macos", 10);
+    strcpy(id.board_id, "J123cAP");
+    hv_dt_fixup_set_identity(&id);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, "Mac13,1") == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    CHECK(memmem(adt, apos, "J123CAP", 7));
+    CHECK(memmem(adt, apos, "j123cap", 7));
 }
 
 /* iBoot's serial-number as one machine's tree carried it: eight characters and then bytes the

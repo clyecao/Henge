@@ -426,8 +426,12 @@ test-jit-advice: $(B)/test_jit_advice $(B)/test_jit_shortcut
 $(B)/test_device_identity: ios/Henge/DeviceIdentity.swift tests/test_device_identity.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
-test-identity: $(B)/test_device_identity
+$(B)/test_vm_startup: ios/Henge/VirtualMac.swift ios/Henge/GuestRestartGuard.swift tests/test_vm_startup.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+test-identity: $(B)/test_device_identity $(B)/test_vm_startup
 	$(B)/test_device_identity
+	$(B)/test_vm_startup
 .PHONY: test-identity
 
 # Disk growth: GPT validation, recovery relocation, and preservation of the original on failure.

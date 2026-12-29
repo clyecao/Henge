@@ -27,6 +27,8 @@ HENGE_EXPORT HengeDualMapping *henge_ios_jit_get_mapping(void);
 
 static _Atomic int state;
 static int exit_reason, exit_outcome;
+static int exit_panicked;
+static char exit_panic_summary[sizeof(((HvVmapple *)0)->panic_summary)];
 static pthread_rwlock_t api_lock = PTHREAD_RWLOCK_INITIALIZER;
 static _Atomic uint64_t generation;
 static int installer_session;
@@ -41,6 +43,7 @@ static char identity_soc[32], identity_name[32], identity_model[32];
 static char identity_board[32], identity_serial[32], identity_mlb[32];
 static uint8_t identity_mac[6];
 static int identity_has_mac;
+static enum { ID_PROFILE, ID_NATIVE, ID_CUSTOM } identity_mode;
 
 static int account_compat;
 
@@ -50,6 +53,7 @@ void henge_vm_set_account_compat(int on) {
 }
 
 void henge_vm_set_identity(const char *soc_name, const char *product_name, const char *model_id) {
+    identity_mode = ID_PROFILE;
     snprintf(identity_soc, sizeof identity_soc, "%s", soc_name ? soc_name : "");
     snprintf(identity_name, sizeof identity_name, "%s", product_name ? product_name : "");
     snprintf(identity_model, sizeof identity_model, "%s", model_id ? model_id : "");
@@ -59,16 +63,19 @@ void henge_vm_set_identity(const char *soc_name, const char *product_name, const
     identity_has_mac = 0;
 }
 
+void henge_vm_set_native_identity(void) {
+    henge_vm_set_identity(NULL, NULL, NULL);
+    identity_mode = ID_NATIVE;
+}
+
 void henge_vm_set_hardware_identity(const char *soc_name, const char *product_name, const char *model_id,
                                     const char *board_id, const char *serial, const char *mac_en0,
                                     const char *mlb) {
-    snprintf(identity_soc, sizeof identity_soc, "%s", soc_name ? soc_name : "");
-    snprintf(identity_name, sizeof identity_name, "%s", product_name ? product_name : "");
-    snprintf(identity_model, sizeof identity_model, "%s", model_id ? model_id : "");
+    henge_vm_set_identity(soc_name, product_name, model_id);
+    identity_mode = ID_CUSTOM;
     snprintf(identity_board, sizeof identity_board, "%s", board_id ? board_id : "");
     snprintf(identity_serial, sizeof identity_serial, "%s", serial ? serial : "");
     snprintf(identity_mlb, sizeof identity_mlb, "%s", mlb ? mlb : "");
-    identity_has_mac = 0;
     if (mac_en0 && *mac_en0) {
         unsigned int b[6] = {0};
         if (sscanf(mac_en0, "%2x:%2x:%2x:%2x:%2x:%2x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
@@ -93,6 +100,10 @@ static void on_exit(int reason) {
     state = 3;
     exit_reason = reason;
     int halt = hv_vm_cpu(0)->halted;
+    /* pvpanic event 2 is followed by HV_HALT_RESET. Keep the original power
+       outcome so the UI can limit panic loops without counting clean restarts. */
+    exit_panicked = (hv_vm_board()->panic_events & 3) != 0 || halt == HV_HALT_PANIC;
+    memcpy(exit_panic_summary, hv_vm_board()->panic_summary, sizeof exit_panic_summary);
     exit_outcome = HENGE_VM_OUTCOME_ERROR;
     if (reason == HV_EXIT_HALT) switch (halt) {
     case HV_HALT_SHUTDOWN: exit_outcome = HENGE_VM_OUTCOME_SHUTDOWN; break;
@@ -152,6 +163,8 @@ static int failed_start(void) {
 static int started(char *err, size_t errlen) {
     stopped_blocks = stopped_tx = stopped_rx = 0;
     exit_reason = exit_outcome = 0;
+    exit_panicked = 0;
+    exit_panic_summary[0] = 0;
     state = 1;
     if (hv_vm_start(1, on_exit) != 0) {
         snprintf(err, errlen, "There are not enough resources to start the Mac's CPU threads.");
@@ -251,7 +264,10 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
         return failed_start();
     }
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .seed = seed, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
-                    .account_compat = account_compat,
+                    .native_hardware = identity_mode == ID_NATIVE,
+                    .account_compat = account_compat && identity_mode != ID_NATIVE,
+                    .model = identity_mode == ID_CUSTOM ? identity_model : NULL,
+                    .board_id = identity_board[0] ? identity_board : NULL,
                     .soc_name = identity_soc[0] ? identity_soc : NULL,
                     .product_name = identity_name[0] ? identity_name : NULL,
                     .model_id = identity_model[0] ? identity_model : NULL,
@@ -343,6 +359,13 @@ int henge_vm_exit_outcome(void) {
     int outcome = state == 2 ? exit_outcome : HENGE_VM_OUTCOME_ERROR;
     pthread_rwlock_unlock(&api_lock);
     return outcome;
+}
+int henge_vm_exit_panic(char *message, size_t size) {
+    pthread_rwlock_rdlock(&api_lock);
+    int panicked = state == 2 && exit_panicked;
+    if (message && size) snprintf(message, size, "%s", panicked ? exit_panic_summary : "");
+    pthread_rwlock_unlock(&api_lock);
+    return panicked;
 }
 static const char *exit_description(void) {
     switch (exit_outcome) {
