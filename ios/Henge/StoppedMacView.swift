@@ -38,7 +38,9 @@ struct StoppedMacView: View {
             Text(detail).font(.subheadline).foregroundStyle(.white.opacity(0.7))
                 .multilineTextAlignment(.center)
             if !panicExcerpt.isEmpty {
-                Text(panicExcerpt).font(.system(.caption, design: .monospaced)).lineLimit(3)
+                // Keep the trailing library or process name visible on narrow displays.
+                Text(panicExcerpt).font(.system(.caption, design: .monospaced))
+                    .lineLimit(3).truncationMode(.middle)
             }
             if let start { Button("Start Mac", action: start).buttonStyle(.borderedProminent) }
             Button("Close", action: close).buttonStyle(.bordered)
