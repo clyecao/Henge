@@ -182,7 +182,11 @@ struct SessionView: View {
             if phase == .background && bootRAM > 0 { InstantResume.suspend(mac, ramMB: bootRAM, cpus: cpus) }
         }
         .onChange(of: showDetails) { showing in
-            if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
+            if showing {
+                HardwareKeys.releaseAll()
+                StickyKeys.shared.releaseAll()
+                log = HengeLog.recentLines(30)
+            }
         }
         .onChange(of: confirmStop) { showing in
             if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
@@ -548,7 +552,7 @@ struct SessionView: View {
                 }
                 Section("Log") {
                     VStack(alignment: .leading, spacing: 1) {
-                        ForEach(Array(log.suffix(30).enumerated()), id: \.offset) { _, line in
+                        ForEach(Array(log.enumerated()), id: \.offset) { _, line in
                             Text(line).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                         }
                     }
@@ -677,7 +681,7 @@ struct SessionView: View {
             framesOut = henge_vm_net_frames(1)
             framesIn = henge_vm_net_frames(0)
             helperRunning = Sharing.helperRunning
-            log = Array(HengeLog.recentLines(200))
+            if showDetails { log = HengeLog.recentLines(30) }
             let heat = ProcessInfo.processInfo.thermalState
             if heat.rawValue != thermalState.rawValue {
                 thermalState = heat

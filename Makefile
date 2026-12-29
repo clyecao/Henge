@@ -15,7 +15,7 @@ TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_jit_cache \
         $(B)/test_encoding $(B)/test_undefined $(B)/test_pvg_surface $(B)/test_pvg_mapper $(B)/test_microphone $(B)/test_install_usb \
         $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_usb_bounds $(B)/test_dns_bounds $(B)/test_engine_bounds \
-        $(B)/test_metallib_bounds
+        $(B)/test_metallib_bounds $(B)/test_blk_completion $(B)/test_native_log_reader
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -184,6 +184,12 @@ $(B)/test_pvg_mapper: tests/test_pvg_mapper.c $(ENGINE) $(B)/gicv3.o $(B)/pvg_li
 
 $(B)/test_metallib_bounds: tests/test_metallib_bounds.c devices/metallib.c devices/metallib.h | $(B)
 	$(CC) $(CFLAGS) tests/test_metallib_bounds.c devices/metallib.c -o $@
+
+$(B)/test_blk_completion: tests/test_blk_completion.c devices/virtio_blk.c devices/virtio_blk.h $(ENGINE) $(B)/virtio.o $(B)/pcie.o $(B)/gicv3.o | $(B)
+	$(CC) $(CFLAGS) $< $(ENGINE) $(B)/virtio.o $(B)/pcie.o $(B)/gicv3.o -o $@
+
+$(B)/test_native_log_reader: ios/Henge/NativeLogReader.swift tests/test_native_log_reader.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
 
 $(B)/test_graphics_rings: tests/test_graphics_rings.c devices/pvg_lite.c devices/pvg_lite.h $(ENGINE) $(B)/gicv3.o | $(B)
 	$(CC) $(CFLAGS) $< $(ENGINE) $(B)/gicv3.o -framework CoreFoundation -o $@

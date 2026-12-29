@@ -9,7 +9,7 @@
    AppleVirtIOInput drivers expect: it calls a device with relative X/Y a
    mouse, one with absolute X/Y a trackpad, and one with keys but no left
    button a keyboard. Events come from the host UI on any thread
-   (hv_virtio_input_send) and reach the guest from the CPU thread
+   (hv_virtio_input_send or hv_virtio_mouse_report) and reach the guest from the CPU thread
    (hv_virtio_input_poll, from the board's tick). */
 enum { HV_VINPUT_KEYBOARD, HV_VINPUT_MOUSE };
 
@@ -38,6 +38,9 @@ typedef struct HvVirtioInput {
 HvVirtioInput *hv_virtio_input_create(HvMachine *m, HvPcie *bus, int kind);
 /* Any thread: queue one event (send HV_EV_SYN, 0, 0 after each group). */
 void hv_virtio_input_send(HvVirtioInput *d, uint16_t type, uint16_t code, int32_t value);
+/* Queue both relative axes, an optional key or wheel event, and SYN together.
+   Pass HV_EV_SYN as the type for motion alone. */
+void hv_virtio_mouse_report(HvVirtioInput *d, int32_t dx, int32_t dy, uint16_t type, uint16_t code, int32_t value);
 /* CPU thread: hand queued events to the guest's buffers. */
 void hv_virtio_input_poll(HvVirtioInput *d);
 

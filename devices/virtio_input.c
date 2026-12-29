@@ -97,6 +97,14 @@ static void notify(HvVirtio *v, int q) {
     if (any) hv_virtio_interrupt(v);
 }
 
+/* Caller holds mu and has reserved space. */
+static void append_event(HvVirtioInput *d, uint16_t type, uint16_t code, int32_t value) {
+    uint32_t i = d->tail++ % HV_VINPUT_RING;
+    d->ring[i].type = type;
+    d->ring[i].code = code;
+    d->ring[i].value = (uint32_t)value;
+}
+
 void hv_virtio_input_send(HvVirtioInput *d, uint16_t type, uint16_t code, int32_t value) {
     if (!d) return;
     pthread_mutex_lock(&d->mu);
@@ -104,10 +112,68 @@ void hv_virtio_input_send(HvVirtioInput *d, uint16_t type, uint16_t code, int32_
         d->head++; /* full: lose the oldest */
         d->dropped++;
     }
-    uint32_t i = d->tail++ % HV_VINPUT_RING;
-    d->ring[i].type = type;
-    d->ring[i].code = code;
-    d->ring[i].value = (uint32_t)value;
+    append_event(d, type, code, value);
+    pthread_mutex_unlock(&d->mu);
+    hv_machine_wake(d->vio.m);
+}
+
+/* A guest short of descriptors may already have seen the start of the
+   oldest report. Keep its suffix and prefer dropping motion over buttons. */
+static int drop_mouse_report(HvVirtioInput *d, uint16_t type, uint16_t code) {
+    uint32_t drop = 0, count = 0;
+    for (uint32_t at = d->head; at != d->tail;) {
+        uint32_t start = at, i = at % HV_VINPUT_RING;
+        int whole = d->ring[i].type == HV_EV_REL && d->ring[i].code == HV_REL_X;
+        int key = -1;
+        do {
+            i = at++ % HV_VINPUT_RING;
+            if (d->ring[i].type == HV_EV_KEY) key = d->ring[i].code;
+        } while (at != d->tail && d->ring[i].type != HV_EV_SYN);
+        if (!whole || d->ring[i].type != HV_EV_SYN) continue;
+        /* A full queue of clicks must still accept releases. Only remove a
+           button state superseded by a queued or incoming event for that button. */
+        if (key >= 0) {
+            if (type != HV_EV_KEY || count) continue;
+            if (key != code) {
+                uint32_t j = at;
+                for (; j != d->tail; j++) {
+                    uint32_t k = j % HV_VINPUT_RING;
+                    if (d->ring[k].type == HV_EV_KEY && d->ring[k].code == key) break;
+                }
+                if (j == d->tail) continue;
+            }
+        }
+        drop = start;
+        count = at - start;
+        if (key < 0) break;
+    }
+    if (!count) return 0;
+    while (drop != d->head) {
+        drop--;
+        d->ring[(drop + count) % HV_VINPUT_RING] = d->ring[drop % HV_VINPUT_RING];
+    }
+    d->head += count;
+    d->dropped += count;
+    return 1;
+}
+
+void hv_virtio_mouse_report(HvVirtioInput *d, int32_t dx, int32_t dy, uint16_t type, uint16_t code, int32_t value) {
+    if (!d) return;
+    uint32_t count = type == HV_EV_SYN ? 3 : 4;
+    pthread_mutex_lock(&d->mu);
+    while (d->tail - d->head > HV_VINPUT_RING - count) {
+        if (!drop_mouse_report(d, type, code)) {
+            d->dropped += count;
+            pthread_mutex_unlock(&d->mu);
+            return;
+        }
+    }
+    /* macOS retains omitted axes, so clicks and scrolling must explicitly
+       clear both deltas or the pointer repeats its last motion. */
+    append_event(d, HV_EV_REL, HV_REL_X, dx);
+    append_event(d, HV_EV_REL, HV_REL_Y, dy);
+    if (type != HV_EV_SYN) append_event(d, type, code, value);
+    append_event(d, HV_EV_SYN, 0, 0);
     pthread_mutex_unlock(&d->mu);
     hv_machine_wake(d->vio.m);
 }

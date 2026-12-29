@@ -8,24 +8,19 @@ import os
 ///
 /// The problem this solves: QEMU and Henge's own C code write diagnostics with
 /// `fprintf(stderr, ...)`, and on iOS stderr goes nowhere a user can reach. So
-/// before anything else runs, stdout and stderr are redirected into a pipe that a
-/// reader thread drains, writing every line to three places at once:
+/// before anything else runs, stdout and stderr are redirected to a native log.
+/// A file watcher forwards complete lines to three places:
 ///
 ///   * `Documents/henge.log`, retrievable over the Files app or the share sheet
 ///   * `os_log`, so Console.app shows it live with the device attached
 ///   * an in-memory ring buffer the app can display without leaving the device
-///
-/// Because QEMU's output and Henge's Swift logging both land in the same stream,
-/// the ordering between "the JIT region was allocated" and "QEMU started
-/// translating" is preserved, which is exactly the ordering that matters when
-/// something goes wrong.
 enum HengeLog {
     private static let osLog = Logger(subsystem: "com.henge.app", category: "henge")
 
     /// Exposed because a C signal handler closure cannot capture context.
     fileprivate static var rawLogFD: Int32 { logFD }
     private static var logFD: Int32 = -1
-    fileprivate static var pipeReadFD: Int32 = -1
+    fileprivate static var nativeReadFD: Int32 = -1
 
     /// Scratch space for the crash handler, taken before it is needed.
     /// Nothing inside a signal handler may allocate.
@@ -35,7 +30,8 @@ enum HengeLog {
     /// Frame pointers for the crash backtrace, taken before they are needed.
     fileprivate static let crashFrames =
         UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 64)
-    private static var pipeWriteFD: Int32 = -1
+    private static var nativeReader: NativeLogReader?
+    private static var nativeWriteFD: Int32 = -1
     /// HV_LOG_CONSOLE: a copy of the original stderr, so `devicectl device process launch --console` (and Xcode's
     /// console) can follow the log live. `colorprobe` (any text) mirrors only lines containing it; `all` mirrors everything.
     private static var consoleFD: Int32 = -1
@@ -66,10 +62,7 @@ enum HengeLog {
         guard !started else { return }
         started = true
 
-        // A write to a pipe whose read end has closed raises SIGPIPE, and the
-        // default action for SIGPIPE is to terminate the process. Since stdout and
-        // stderr are about to become that pipe, ignore it outright -- a logging
-        // failure must never be able to kill the app it is trying to diagnose.
+        // The optional console mirror can still point to a closed pipe.
         signal(SIGPIPE, SIG_IGN)
 
         // Fresh file each launch. StikDebug relaunches us after attaching, so the
@@ -125,24 +118,9 @@ enum HengeLog {
         if logFD >= 0 { fsync(logFD) }
     }
 
-    /// Point stdout and stderr at a pipe we drain ourselves.
-    ///
-    /// Uses raw pipe(2) descriptors held in statics rather than Foundation's Pipe.
-    /// Pipe owns its FileHandles and closes their descriptors when it deallocates,
-    /// so a locally-scoped Pipe tears down the read end the moment this function
-    /// returns -- after which every write to stderr hits a reader-less pipe. These
-    /// descriptors belong to no object and are never closed.
-    /// A file, not a pipe.
-    ///
-    /// A pipe loses everything in it when the process dies: QEMU writes an
-    /// assertion message, aborts before the reader thread is scheduled, and the
-    /// log shows a fatal signal with nothing before it. A file cannot lose
-    /// anything -- stderr is unbuffered, so every byte is on disk as it is
-    /// written, whatever happens next.
-    ///
-    /// The previous run's copy is kept rather than overwritten, because the run
-    /// that crashed is exactly the one worth reading, and it is replayed into
-    /// the next run's henge.log by replayPreviousNativeLog().
+    /// Keep both descriptors open for the lifetime of the process. Unbuffered
+    /// stderr survives even if the app aborts before the watcher runs. The
+    /// crash handler can drain unread bytes and the next launch replays the file.
     private static func redirectStdio() {
         let dir = FileManager.default.urls(for: .documentDirectory,
                                            in: .userDomainMask)[0]
@@ -151,9 +129,9 @@ enum HengeLog {
         try? FileManager.default.removeItem(at: prevURL)
         try? FileManager.default.moveItem(at: cURL, to: prevURL)
 
-        pipeWriteFD = open(cURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
-        pipeReadFD = open(cURL.path, O_RDONLY)
-        guard pipeWriteFD >= 0, pipeReadFD >= 0 else {
+        nativeWriteFD = open(cURL.path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+        nativeReadFD = open(cURL.path, O_RDONLY)
+        guard nativeWriteFD >= 0, nativeReadFD >= 0 else {
             log("boot", "WARNING: could not open henge-native.log (errno \(errno)); "
                       + "C-side stderr will not be captured")
             return
@@ -166,41 +144,12 @@ enum HengeLog {
         }
         setvbuf(stdout, nil, _IOLBF, 0)
         setvbuf(stderr, nil, _IONBF, 0)
-        dup2(pipeWriteFD, STDOUT_FILENO)
-        dup2(pipeWriteFD, STDERR_FILENO)
+        dup2(nativeWriteFD, STDOUT_FILENO)
+        dup2(nativeWriteFD, STDERR_FILENO)
 
-        let t = Thread {
-            var pending = Data()
-            var buf = [UInt8](repeating: 0, count: 16 * 1024)
-            while true {
-                let n = read(pipeReadFD, &buf, buf.count)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    break
-                }
-                // End of file, not end of stream: the writer is still open and
-                // more will arrive. A pipe blocked here; a file returns 0, so
-                // this is where the tail waits.
-                if n == 0 {
-                    usleep(40_000)
-                    continue
-                }
-                pending.append(contentsOf: buf[0..<n])
-
-                // Emit complete lines only, so a partial write never splits a
-                // message across two log entries.
-                while let nl = pending.firstIndex(of: 0x0A) {
-                    let lineData = pending.subdata(in: pending.startIndex..<nl)
-                    pending.removeSubrange(pending.startIndex...nl)
-                    if let line = String(data: lineData, encoding: .utf8) {
-                        emit(line, fromStream: true)
-                    }
-                }
-            }
+        nativeReader = NativeLogReader(fileDescriptor: nativeReadFD) {
+            emit($0, fromStream: true)
         }
-        t.name = "com.henge.log.reader"
-        t.qualityOfService = .userInitiated
-        t.start()
     }
 
     /// Turn "the app vanished with no crash log" into a labelled last line.
@@ -220,31 +169,11 @@ enum HengeLog {
                     let n = strlen(p)
                     if HengeLog.rawLogFD >= 0 { _ = write(HengeLog.rawLogFD, p, n) }
                 }
-                // Drain whatever C wrote but the reader thread never got to.
-                //
-                // QEMU's own abort messages -- assertion text, error_report --
-                // go to stderr, which is a pipe read by a thread. When the
-                // process aborts, that thread has usually not been scheduled
-                // since the write, so the message dies in the pipe buffer and
-                // the log shows the fatal signal with nothing before it. That
-                // happened on the first virtio-sound boot and cost the whole
-                // diagnosis: a correct command line, a device that exists, and
-                // no reason given.
-                //
-                // read(2) and write(2) are async-signal-safe; the non-blocking
-                // flag is what stops this hanging when the pipe is empty.
-                if HengeLog.pipeReadFD >= 0 {
-                    // Reading a file now, so this cannot block and cannot
-                    // miss anything: whatever the tailer has not reached is
-                    // still on disk at this descriptor's offset.
-                    // A buffer allocated up front, because this one did not
-                    // work: creating an array here allocates, and abort() can
-                    // be raised while the allocator's lock is held -- so the
-                    // drain deadlocked inside malloc and took the fsync with
-                    // it. The marker was written and nothing after it, which
-                    // looked exactly like "QEMU printed nothing".
+                // Drain unread bytes from the watcher's file offset using only
+                // preallocated storage and async-signal-safe operations.
+                if HengeLog.nativeReadFD >= 0 {
                     while true {
-                        let n = read(HengeLog.pipeReadFD, HengeLog.crashBuf, 8192)
+                        let n = read(HengeLog.nativeReadFD, HengeLog.crashBuf, 8192)
                         if n <= 0 { break }
                         if HengeLog.rawLogFD >= 0 {
                             _ = write(HengeLog.rawLogFD, HengeLog.crashBuf, n)
@@ -284,7 +213,7 @@ enum HengeLog {
 
     // MARK: - Emitting
 
-    /// - Parameter fromStream: true when the line came out of the captured pipe,
+    /// - Parameter fromStream: true when the line came from the native log,
     ///   meaning the C side already sent it to os_log itself.
     private static func emit(_ line: String, fromStream: Bool) {
         ringLock.lock()

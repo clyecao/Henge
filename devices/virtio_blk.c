@@ -203,11 +203,14 @@ static void *worker(void *opaque) {
         b->inflight--;
         int wake_done = b->fence && b->inflight == 0;
         if (fence) b->fence = 0;
+        /* The first completion wakes CPU 0 for the batch. Publish the flag
+           before completed so that drain's final poll sees the work too. */
+        int wake_cpu = !__atomic_exchange_n(&b->completion_pending, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&b->completed, 1, __ATOMIC_RELEASE);
         if (wake_done) pthread_cond_broadcast(&b->done_cv);
         if (fence) pthread_cond_broadcast(&b->cv);
         pthread_mutex_unlock(&b->mu);
-        hv_machine_wake(b->vio.m);
+        if (wake_cpu) hv_machine_wake(b->vio.m);
     }
     return NULL;
 }
@@ -323,6 +326,11 @@ void hv_virtio_blk_destroy(HvVirtioBlk *b) {
    a slot is reused once it and every slot before it are back. */
 void hv_virtio_blk_poll(HvVirtioBlk *b) {
     if (!b) return;
+    int look = b->look && (b->vio.status & 4) && b->vio.q[0].enabled; /* DRIVER_OK after resume */
+    if (!look && !__atomic_load_n(&b->completion_pending, __ATOMIC_RELAXED)) return;
+    /* A racing completion is either acquired here or arms a new wake. A
+       plain store after the scan could lose a completion in an earlier slot. */
+    __atomic_exchange_n(&b->completion_pending, 0, __ATOMIC_ACQUIRE);
     int q = -1;
     for (uint32_t i = b->published; i != b->submitted; i++) {
         HvVblkReq *r = &b->ring[i % HV_VBLK_RING];
@@ -343,7 +351,7 @@ void hv_virtio_blk_poll(HvVirtioBlk *b) {
         hv_virtio_interrupt(&b->vio);
         notify(&b->vio, q); /* requests that waited for room in the ring */
     }
-    if (b->look && (b->vio.status & 4) && b->vio.q[0].enabled) { /* DRIVER_OK */
+    if (look) {
         b->look = 0;
         notify(&b->vio, 0);
     }

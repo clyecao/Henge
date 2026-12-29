@@ -16,6 +16,46 @@ static void check(const char *what, int ok) {
     if (!ok) { fprintf(stderr, "FAIL: %s\n", what); failures++; }
 }
 
+/* With no CPU attached, the machine's device-work counter records just our wakes. */
+static void verify_report_queue(void) {
+    static HvMachine m;
+    m.stats_interval = 1;
+    HvVirtioInput d = {.mu = PTHREAD_MUTEX_INITIALIZER};
+    d.vio.m = &m;
+    d.head = d.tail = UINT32_MAX - 1; /* cross both the ring and the counter boundary */
+    hv_virtio_mouse_report(&d, 11, 22, HV_EV_SYN, 0, 0);
+    hv_virtio_mouse_report(&d, 0, 0, HV_EV_KEY, HV_BTN_LEFT, 0);
+    hv_virtio_mouse_report(&d, 0, 0, HV_EV_REL, HV_REL_WHEEL, 1);
+    check("one wake per movement, click and wheel report", d.tail - d.head == 11 && m.stats.kick_src[3] == 3);
+    for (unsigned i = 0; i < (HV_VINPUT_RING - 11) / 4; i++)
+        hv_virtio_mouse_report(&d, 0, 0, HV_EV_REL, HV_REL_WHEEL, 2);
+    d.head++; /* guest has consumed X and is waiting for more descriptors */
+    hv_virtio_mouse_report(&d, 0, 0, HV_EV_REL, HV_REL_HWHEEL, -9);
+    check("overflow drops a whole wheel report", d.dropped == 4 && d.tail - d.head == HV_VINPUT_RING - 2);
+#define AT(n) d.ring[(d.head + (n)) % HV_VINPUT_RING]
+    check("keep the remainder of a partially delivered move",
+          AT(0).code == HV_REL_Y && AT(0).value == 22 && AT(1).type == HV_EV_SYN);
+    check("keep queued button release before later scrolls",
+          AT(4).type == HV_EV_KEY && AT(4).code == HV_BTN_LEFT && AT(4).value == 0 &&
+          AT(5).type == HV_EV_SYN && AT(8).code == HV_REL_WHEEL && AT(8).value == 2);
+#undef AT
+    check("newest horizontal scroll survives overflow", (int32_t)d.ring[(d.tail - 2) % HV_VINPUT_RING].value == -9);
+
+    d.head = d.tail;
+    for (unsigned i = 0; i < HV_VINPUT_RING / 4; i++)
+        hv_virtio_mouse_report(&d, 0, 0, HV_EV_KEY, HV_BTN_LEFT, i & 1);
+    uint64_t wakes = m.stats.kick_src[3];
+    hv_virtio_mouse_report(&d, 1, 2, HV_EV_SYN, 0, 0);
+    check("a rejected move cannot split a button report or wake the guest", d.dropped == 7 && m.stats.kick_src[3] == wakes);
+    hv_virtio_mouse_report(&d, 0, 0, HV_EV_KEY, HV_BTN_LEFT, 0);
+    check("a full queue still accepts the latest button release", d.dropped == 11 && d.tail - d.head == HV_VINPUT_RING &&
+          d.ring[(d.tail - 2) % HV_VINPUT_RING].value == 0 && m.stats.kick_src[3] == wakes + 1);
+    hv_virtio_mouse_report(&d, 0, 0, HV_EV_KEY, HV_BTN_MIDDLE, 0);
+    check("a full queue of left clicks still accepts a middle release", d.dropped == 15 &&
+          d.ring[(d.tail - 2) % HV_VINPUT_RING].code == HV_BTN_MIDDLE && m.stats.kick_src[3] == wakes + 2);
+    pthread_mutex_destroy(&d.mu);
+}
+
 static void fixture(const char *path, const void *data, size_t size) {
     int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0 || (data && write(fd, data, size) != (ssize_t)size) || ftruncate(fd, size)) exit(1);
@@ -138,6 +178,7 @@ static void verify_absolute_pointer(HvVmapple *board) {
 
 int main(void) {
     alarm(20);
+    verify_report_queue();
     char dir[] = "/tmp/henge-mouse-XXXXXX", rom[256], disk[256], aux[256], ram[256], error[256];
     if (!mkdtemp(dir)) return 1;
     snprintf(rom, sizeof rom, "%s/rom", dir);
